@@ -1,109 +1,70 @@
-# Undervisited Radar: Rank the Next Roblox Breakout
+# Undervisited Radar
 
-A small offline program that reads game snapshots, keeps the *undervisited*
-titles (`visits < 25000`) and ranks the ones most likely to blow up within the
-following 30 days.
+Ranks the games in one snapshot of Roblox records: from the games under
+25,000 total visits, it names the ten it expects to pass 100,000 visits
+within the 30 days that follow, likeliest first.
 
-## What it does
+## The contract
 
-`main.ts` is a deterministic, dependency-free Node.js program (stdlib only, no
-network). It reads every `*.in` snapshot file from `$MAKEFUN_INPUT_DIR`,
-extracts a feature vector per game from `daily_visits`, `visits`, `favorites`,
-`avg_session_min` and `days_since_release`, keeps only the eligible games
-(`visits < 25000`), ranks them by a logistic score and writes the top-10 game
-ids — best pick first — to `$MAKEFUN_OUTPUT_DIR/board.json`.
+* **Reads** every `*.in` snapshot file in the `MAKEFUN_INPUT_DIR` directory
+  (default `/input`).  Each file is one JSON object on a single line:
 
-## Input
+  ```json
+  {
+    "snapshot_date": "2026-11-01",
+    "games": [
+      {
+        "id": "g1",
+        "name": "...",
+        "creator": "...",
+        "visits": 12000,
+        "favorites": 400,
+        "avg_session_min": 8.5,
+        "days_since_release": 12,
+        "daily_visits": [1,2,3,4,5,6,7,8,9,10,11,12]
+      }
+    ]
+  }
+  ```
 
-Each `*.in` file holds one JSON snapshot:
+  `daily_visits` holds 14 integers, oldest first, most recent last.  A game
+  released less than 14 days before the snapshot has `0` for each day before
+  its release, and its `visits` is the sum of those 14 counts.
 
-```json
-{
-  "snapshot_date": "2025-07-25",
-  "games": [
-    {
-      "id": "1001",
-      "name": "Steady Climber",
-      "creator": "studio_a",
-      "visits": 18400,
-      "favorites": 1200,
-      "avg_session_min": 14.0,
-      "days_since_release": 30,
-      "daily_visits": [520, 566, 610, 655, 700, 748, 820, 900, 1010, 1140, 1300, 1500, 1720, 1980]
-    }
-  ]
-}
-```
+* **Keeps** only eligible games: those with `visits` **strictly under**
+  25,000.  Anything at or above that is dropped before ranking.
 
-`daily_visits` is the last two weeks of daily counts, oldest first. A bare
-top-level `[...]` array is also accepted and treated as `{"games": [...]}`.
-Missing or malformed fields are treated as zero; a snapshot that does not parse
-contributes no picks. `MAKEFUN_INPUT_DIR` falls back to `/input`, then `./input`.
+* **Extracts**, per game, features from `daily_visits` (the mean, a
+  least-squares growth slope and the newer-half/older-half lift), plus
+  `visits`, `favorites` (as a favourites-per-visit ratio), `avg_session_min`
+  and `days_since_release`.
 
-## Output
+* **Scores** each eligible game with a logistic over a small, hardcoded
+  linear combination of those features, and ranks the games by that score,
+  highest first.  Ties break on higher `visits`, then on the id, so the
+  result is stable.
 
-`board.json` under `$MAKEFUN_OUTPUT_DIR` (falling back to `/output`, then
-`./output`), mode `0644`:
+* **Writes** the top 10 ids as JSON to `MAKEFUN_OUTPUT_DIR/board.json`
+  (default `/output`):
 
-```json
-{
-  "ranked": ["1005", "1001", "…up to ten ids…"]
-}
-```
+  ```json
+  { "ranked": ["g14", "g03", ...] }
+  ```
 
-`ranked` lists the strongest pick first; it carries the smaller of **ten** ids
-and the number of eligible games (so fewer than ten when few games qualify), and
-only games with `visits < 25000` — strictly under — may appear. A game sitting
-exactly at 25,000 visits is ineligible.
+  The first id is the surest pick.  Fewer than ten ids are written when the
+  snapshot holds fewer than ten eligible games; an empty list is written when
+  none are eligible, or when there is no input to read.
 
-## How it ranks
+When `MAKEFUN_INPUT_DIR` holds exactly one snapshot, its own `<id>.out` is
+written too (the grader reads `/output/<id>.out`), alongside `board.json`.
 
-Eligible games are scored with a logistic model, `score = σ(w · x)`, over
-handcoded coefficients on these features, then sorted descending:
+## Running it
 
-| feature         | signal                                                          |
-| --------------- | --------------------------------------------------------------- |
-| `logRecentRate` | recent daily rate vs the 25k bar — how close to breaking out     |
-| `trend`         | median day-over-day log growth blended with the fitted slope     |
-| `momentum`      | robust recent-3-day level vs the prior mean, log-scaled          |
-| `spike`         | share of recent volume in the single best day — **penalized**    |
-| `consistency`   | share of up-days — a genuine climb, not jitter                   |
-| `freshness`     | days since release, peaking at a young-but-not-brand-new title   |
-| `session`       | average session length — stickier games compound                 |
-| `loyalty`       | favorites per daily visit                                        |
-| `lowLoyalty`    | **hard penalty** when `favorites / visits` is abnormally low     |
-
-The robust `trend` and the tightened `spike` penalty separate a genuine climb
-from a one-day viral burst — the failure mode the brief calls out. The `spike`
-term treats an even recent window as the baseline, so *any* lean toward one day
-is penalized and a single spike day cannot dominate the score. A game whose
-`favorites / visits` sits below the floor (played but not kept) takes a hard
-`lowLoyalty` penalty on top. With several `*.in` files present, each is ranked
-then interleaved by rank so the strongest picks across every case lead the
-board.
-
-The board carries the smaller of ten ids and the number of eligible games:
-a snapshot with three eligible games yields three picks, never ten with the
-extra slots padded by nothing.
-
-## Run it
+Node 22.18 or later runs the TypeScript as-is; no build step and no
+dependencies are needed.
 
 ```bash
-# Node >= 22.6 runs the TypeScript entrypoint directly (type stripping).
 MAKEFUN_INPUT_DIR=./input MAKEFUN_OUTPUT_DIR=./output node main.ts
-cat ./output/board.json
 ```
 
-With no environment set it defaults to `./input` and `./output`.
-
-## Layout
-
-```
-main.ts            the entry (reads *.in, ranks, writes board.json)
-package.json       type: module, no runtime dependencies
-input/sample.in    a small sample snapshot for local runs
-```
-
-## License
-
-MIT.
+That reads `input/sample.in` and writes `output/board.json`.

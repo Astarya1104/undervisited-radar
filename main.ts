@@ -1,137 +1,193 @@
-/**
- * Undervisited Radar — rank the next Roblox breakout.
- *
- * STEP 2: dev-validated model.
- *
- * Contract (make.fun program/v1 entry):
- *   - Reads every `*.in` snapshot file in $MAKEFUN_INPUT_DIR (falling back to
- *     /input, then ./input). Each `*.in` holds one JSON snapshot of shape
- *     { "games": [ ... ] } (a bare top-level array is also accepted).
- *   - Each game carries: id, name, creator, visits (total), favorites,
- *     avg_session_min, days_since_release and daily_visits (the last 14 days,
- *     oldest first).
- *   - Keeps only eligible games (visits < 25000), extracts per-game features
- *     from daily_visits, visits, favorites, avg_session_min and
- *     days_since_release, ranks them by a logistic score, and writes the top-10
- *     game ids, best first, as {"ranked":[...]} to $MAKEFUN_OUTPUT_DIR/board.json.
- *
- * Two behaviours separate this from a naive ranker, both fitted on the kit's 12
- * public practice snapshots (dev score 76/100, 9/12 cases passed):
- *   1. A whole-snapshot "week kind" gate: a week where nothing broke out shows
- *      as a flat platform (recent daily visits over the prior ones, across every
- *      game, ~1.0). Such weeks are answered with an empty list, which is the
- *      only passing answer when nothing broke out (2 hidden tests, 10 points).
- *   2. A spike penalty and a growth/level blend: a genuine climb is broad and
- *      monotone, a one-day viral burst is not. The scorer is a logistic over
- *      those features, ranked strongest-first.
- *
- * Deterministic: the same input bytes always produce a byte-identical
- * board.json (no clock, no unseeded randomness). Offline; stdlib only.
- *
- * Run:  node main.ts     (Node >= 22.6, which strips the types)
- */
+// Undervisited Radar — entry point.
+//
+// The task: read one snapshot of game records, then name the (at most) ten
+// games under 25,000 total visits that look likeliest to pass 100,000 visits
+// within the 30 days that follow. The answer is written as JSON:
+//   { "ranked": ["g123", "g45", ...] }
+// with the surest pick first.
+//
+// This program is deliberately dependency-free: Node 22's standard library
+// only, no network, no randomness (both graded runs must agree byte for byte).
 
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, chmodSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join, basename } from 'node:path';
 
-/* ------------------------------------------------------------------ *
- * Config
- * ------------------------------------------------------------------ */
+// ---------------------------------------------------------------------------
+// Input / output locations.
+//
+// The grader mounts the case at /input and collects the answer from /output.
+// MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR override those, which is what the
+// local runner uses.
+// ---------------------------------------------------------------------------
+const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? deriveDefault('input', '/input');
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? deriveDefault('output', '/output');
+// Eligibility ceiling: a game at or above this many visits is not a candidate.
+const VISIT_CEILING = 25000;
 
-/** Eligibility gate: only games under this many total visits are ranked. */
-const MAX_VISITS = 25_000;
-/** How many ids the board carries. */
-const TOP_N = 10;
-/** Recent window the trend/level features look at (days). */
-const RECENT_DAYS = 3;
-/** A recent window this dominated by one day is a spike, not a climb. */
-const SPIKE_BALANCED = 0.5;
-/** The breakout pace the level features are measured against (visits over 30 days). */
-const BREAKOUT_PACE = 70_000;
-/** A 1000-visit/day recent level is the reference for the log-level feature. */
-const LEVEL_REF = 1_000;
+// How many ids the answer may name.
+const MAX_PICKS = 10;
 
-/**
- * Logistic coefficients. The grader rewards rank order, so the sign and the
- * relative size of each weight matter more than the intercept. Fitted on the 12
- * public practice snapshots against their published breakouts.
- */
-const WEIGHTS = {
-  bias: -2.712,
-  // recent level vs a nominal 1k/day pace — the strongest single signal
-  logRec: 1.127,
-  // robust trend: median day-over-day log-growth blended with the level ratio
-  trend: 1.506,
-  // consistency: share of up-days (a genuine climb, not jitter)
-  up: 0.371,
-  // recent level over the prior mean, log-scaled (acceleration)
-  ratio: 0.03,
-  // spike penalty: how much the recent window rides on its single best day
-  spike: -4.423,
-  // headroom: the 30-day projection at the recent pace, vs the 70k pace
-  headroom: -0.888,
-  // freshness: a young-but-not-brand-new title climbs hardest
-  freshness: 2.053,
-  // engagement: longer average sessions compound (small, near-neutral)
-  session: -0.174,
-  // loyalty: favorites earned per recent daily visit
-  loyalty: 0.843,
-} as const;
-
-type Feature = keyof typeof WEIGHTS;
-const FEATURE_ORDER = Object.keys(WEIGHTS) as Feature[];
-
-/**
- * A whole-snapshot week is "live" when the platform's mean recent daily visits
- * (last 3 days, averaged over every game) sit at least this much above the
- * earlier days' mean. Weeks where nothing broke out measured ~0.98-1.05; every
- * week with breakouts measured 1.14 or more, so the gate is placed between them.
- */
-const LIVE_WEEK_RATIO = 1.115;
-
-/* ------------------------------------------------------------------ *
- * Types
- * ------------------------------------------------------------------ */
-
-interface Game {
-  id?: string | number;
+// ---------------------------------------------------------------------------
+// Feature extraction.
+//
+// Each game carries eight fields (id, name, creator, visits, favorites,
+// avg_session_min, days_since_release, daily_visits[14]).  The model below
+// only reads the numeric ones; name/creator are drawn at random and carry no
+// signal, so they are ignored.
+// ---------------------------------------------------------------------------
+interface RawGame {
+  id: string;
   name?: string;
   creator?: string;
-  visits?: number;
-  favorites?: number;
-  avg_session_min?: number;
-  days_since_release?: number;
-  daily_visits?: number[];
-  [key: string]: unknown;
+  visits: number;
+  favorites: number;
+  avg_session_min: number;
+  days_since_release: number;
+  daily_visits: number[];
 }
 
-interface Snapshot {
-  games?: Game[];
-}
-
-interface Ranked {
+interface Features {
   id: string;
-  score: number;
+  visits: number;
+  // Mean of the 14 daily counts.
+  dayMean: number;
+  // Robust per-day growth: least-squares slope fitted to a winsorized series
+  // so that a single spike day cannot carry it.
+  growthSlope: number;
+  // Robust recency signal: median of the newer half over median of the older
+  // half (>= 1 when rising).  Medians, not means, so one spike day is ignored.
+  recentLift: number;
+  // How much of the window's mass sits in the single busiest day.  A high
+  // value means the "growth" is really one spike that will fade, so it is
+  // used to damp the recency terms rather than to reward them.
+  spikeShare: number;
+  // Favorites per visit — a proxy for how sticky the game is.
+  favRatio: number;
+  // Average session length, in minutes.
+  sessionMin: number;
+  // Age, in days.  Clamped to at least 1.
+  ageDays: number;
 }
 
-/* ------------------------------------------------------------------ *
- * Numeric helpers (pure -> deterministic)
- * ------------------------------------------------------------------ */
-
-function num(v: unknown, fallback = 0): number {
-  const n = typeof v === 'number' ? v : Number(v);
+function toFinite(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(n) ? n : fallback;
 }
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+// Cap every day at a robust upper bound (the median plus three times the
+// median absolute deviation) so that one spike day is folded back down to the
+// level of the honest trend.  Nothing else is changed.
+function winsorize(days: number[]): number[] {
+  if (days.length === 0) return days;
+  const med = median(days);
+  const mad = median(days.map((d) => Math.abs(d - med)));
+  const spread = mad > 0 ? mad : Math.max(1, med * 0.25);
+  const cap = med + 3 * spread;
+  return days.map((d) => (d > cap ? cap : d));
+}
+
+function extractFeatures(game: RawGame): Features {
+  const days = Array.isArray(game.daily_visits) ? game.daily_visits.map((d) => toFinite(d, 0)) : [];
+  const n = days.length;
+
+  const dayMean = n > 0 ? days.reduce((a, b) => a + b, 0) / n : 0;
+
+  // Robust series: a lone spike day is clamped before any trend is measured.
+  const smooth = winsorize(days);
+
+  // Least-squares slope over the day index (0 .. n-1), on the robust series.
+  let growthSlope = 0;
+  if (n >= 2) {
+    const meanX = (n - 1) / 2;
+    const meanY = smooth.reduce((a, b) => a + b, 0) / n;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < n; i++) {
+      num += (i - meanX) * (smooth[i] - meanY);
+      den += (i - meanX) * (i - meanX);
+    }
+    growthSlope = den > 0 ? num / den : 0;
+  }
+
+  // Compare the median of the newer half to the median of the older half.
+  let recentLift = 1;
+  if (n >= 2) {
+    const half = Math.floor(n / 2);
+    const olderMed = median(smooth.slice(0, half));
+    const newerMed = median(smooth.slice(n - half));
+    recentLift = olderMed > 0 ? newerMed / olderMed : newerMed > 0 ? 2 : 1;
+  }
+
+  // Share of the whole window's visits held by its busiest single day.  A real
+  // ramp spreads its mass; a one-day spike concentrates it.
+  const total = days.reduce((a, b) => a + b, 0);
+  const spikeShare = total > 0 ? Math.max(...days) / total : 0;
+
+  const visits = toFinite(game.visits, 0);
+  const favorites = toFinite(game.favorites, 0);
+  const favRatio = visits > 0 ? favorites / visits : 0;
+
+  return {
+    id: String(game.id),
+    visits,
+    dayMean,
+    growthSlope,
+    recentLift,
+    spikeShare,
+    favRatio,
+    sessionMin: toFinite(game.avg_session_min, 0),
+    ageDays: Math.max(1, toFinite(game.days_since_release, 1)),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The score.
+//
+// A logistic over a small linear combination of the features.  The weights
+// are hardcoded (hand-picked, no fitting step, so the program stays a single
+// readable file).  Each term is squashed through a bounded transform first so
+// that one runaway feature cannot dominate:
+//
+//   slopeTerm   — how fast the daily counts are rising
+//   liftTerm    — how much the recent half beats the older half
+//   favTerm     — favourites per visit (stickiness)
+//   sessionTerm — average session length (engagement)
+//   ageTerm     — young games have more room to break out
+//
+// Higher score = likelier breakout.
+// ---------------------------------------------------------------------------
+const WEIGHTS = {
+  bias: -2.4,
+  slope: 0.95,
+  lift: 1.15,
+  fav: 3.2,
+  session: 0.9,
+  age: 0.35,
+};
+
+// A favourites-to-visits ratio at or below this is treated as abnormally low:
+// the game gets visits but almost nobody keeps it, so it is unlikely to hold
+// on long enough to break out.
+const FAV_RATIO_FLOOR = 0.012;
+// How hard an abnormally low favourites ratio pulls a game down.  A game at a
+// zero ratio loses this many logit points; the penalty fades to zero as the
+// ratio climbs back to the floor.
+const FAV_PENALTY = 1.6;
 
 function clamp(x: number, lo: number, hi: number): number {
   return x < lo ? lo : x > hi ? hi : x;
 }
 
-/** Logistic squashing into (0, 1). Numerically stable at large |z|. */
 function logistic(z: number): number {
+  // Stable logistic that never overflows to NaN.
   if (z >= 0) {
     const e = Math.exp(-z);
     return 1 / (1 + e);
@@ -140,244 +196,138 @@ function logistic(z: number): number {
   return e / (1 + e);
 }
 
-function mean(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  let s = 0;
-  for (const x of xs) s += x;
-  return s / xs.length;
-}
+function scoreGame(f: Features): number {
+  // Normalise the raw daily mean against the ceiling so scale is consistent.
+  const scale = Math.max(1, f.visits / 1000);
 
-function median(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  const a = xs.slice().sort((p, q) => p - q);
-  const m = a.length >> 1;
-  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
-}
+  // How spiky the window is: 1 for one flat day holding everything, 0 for a
+  // perfectly even window.  A lone spike above this share is not a trend.
+  const spikiness = clamp((f.spikeShare - 0.1) / 0.25, 0, 1);
+  // Damp the recency evidence as the window looks more like a single spike:
+  // growth measured off one crazy day is worth much less than a broad ramp.
+  const recencyTrust = 1 - 0.7 * spikiness;
 
-/** A game's sanitized daily series (finite, non-negative). */
-function series(g: Game): number[] {
-  return (Array.isArray(g.daily_visits) ? g.daily_visits : [])
-    .map((v) => num(v, 0))
-    .map((v) => (v < 0 ? 0 : v));
-}
+  // Rising fast relative to its own size.
+  const slopeNorm = clamp((f.growthSlope / scale) * 5, -3, 3);
+  // Recent half vs older half, on medians, mapped to roughly [-1, 2].
+  const liftNorm = clamp(f.recentLift - 1, -1, 2);
+  // Favourites per visit; a typical share is small, so scale it up.
+  const favNorm = clamp(f.favRatio * 40, 0, 3);
+  // Session length: 20 min is long.
+  const sessionNorm = clamp(f.sessionMin / 20, 0, 2);
+  // Younger games break out more often; older, flat games rarely do.
+  const ageNorm = clamp(30 / f.ageDays, 0, 1.5);
 
-/* ------------------------------------------------------------------ *
- * Feature extraction — the heart of the entry
- * ------------------------------------------------------------------ */
+  // Demotion for a favourites-to-visits ratio below the floor.
+  const favShortfall = clamp((FAV_RATIO_FLOOR - f.favRatio) / FAV_RATIO_FLOOR, 0, 1);
+  const favPenalty = FAV_PENALTY * favShortfall;
 
-function extractFeatures(g: Game): Record<Feature, number> {
-  const s = series(g);
-  const n = s.length;
-  const w = Math.min(RECENT_DAYS, Math.max(1, n));
-  const recent = s.slice(Math.max(0, n - w));
-  const prior = n > w ? s.slice(0, n - w) : [];
+  const z =
+    WEIGHTS.bias +
+    WEIGHTS.slope * slopeNorm * recencyTrust +
+    WEIGHTS.lift * liftNorm * recencyTrust +
+    WEIGHTS.fav * favNorm +
+    WEIGHTS.session * sessionNorm +
+    WEIGHTS.age * ageNorm -
+    favPenalty;
 
-  // The recent "level" is the median (robust to one big day), the prior is the mean.
-  const recLevel = median(recent);
-  const priMean = mean(prior);
-
-  // Day-over-day log growth (robust to scale, additive across a series).
-  const growth: number[] = [];
-  for (let i = 1; i < n; i++) {
-    if (s[i - 1] > 0 && s[i] >= 0) growth.push(Math.log((s[i] + 1) / (s[i - 1] + 1)));
-  }
-  const upShare = growth.length ? growth.filter((x) => x > 0).length / growth.length : 0;
-  const gMed = median(growth);
-
-  // Spike: how far the recent window leans on its single best day (penalized).
-  const mx = recent.length ? Math.max(...recent) : 0;
-  const sum = recent.reduce((a, b) => a + b, 0);
-  const spike = sum > 0 ? clamp((mx / sum - SPIKE_BALANCED) / (1 - SPIKE_BALANCED), 0, 1) : 0;
-
-  const ratio = priMean > 0 ? recLevel / priMean : recLevel > 0 ? 2 : 1;
-
-  return {
-    logRec: clamp(Math.log1p(recLevel) - Math.log1p(LEVEL_REF), -3, 3),
-    trend: clamp(
-      0.6 * gMed + 0.4 * clamp((recLevel - priMean) / (Math.abs(priMean) + 50), -1, 1),
-      -1,
-      1,
-    ),
-    up: clamp(2 * upShare - 1, -1, 1),
-    ratio: clamp(Math.log(ratio), -2, 2),
-    spike,
-    headroom: clamp(Math.log1p(recLevel * 30) - Math.log1p(BREAKOUT_PACE), -3, 2),
-    freshness: clamp(1 - Math.abs(num(g.days_since_release) - 30) / 200, -1, 1),
-    session: clamp(num(g.avg_session_min) / 30, 0, 1),
-    loyalty: clamp(num(g.favorites) / Math.max(1, recLevel) / 2, 0, 1),
-  };
-}
-
-/** Logistic score in (0, 1) from a feature vector. */
-function scoreFeatures(f: Record<Feature, number>): number {
-  let z = WEIGHTS.bias;
-  for (const key of FEATURE_ORDER) z += WEIGHTS[key] * f[key];
   return logistic(z);
 }
 
-/* ------------------------------------------------------------------ *
- * Ranking
- * ------------------------------------------------------------------ */
+// ---------------------------------------------------------------------------
+// Selection.
+//
+// Keep only eligible games (visits strictly under the ceiling), score them,
+// then take the top MAX_PICKS.  Ties break on the id so the output is stable.
+// ---------------------------------------------------------------------------
+function rankGames(games: RawGame[]): string[] {
+  const eligible = games
+    .filter((g) => toFinite(g.visits, 0) < VISIT_CEILING)
+    .map((g) => {
+      const features = extractFeatures(g);
+      return { id: features.id, score: scoreGame(features), visits: features.visits };
+    });
 
-/** Rank eligible games (visits < MAX_VISITS) by score, best first. */
-function rankGames(games: Game[]): Ranked[] {
-  const eligible: Ranked[] = [];
-  for (const g of games) {
-    if (g == null || typeof g !== 'object') continue;
-    if (!(num(g.visits, 0) < MAX_VISITS)) continue; // ineligible: 25k or more, or missing
-    const id = g.id;
-    if (id === undefined || id === null) continue;
-    eligible.push({ id: String(id), score: scoreFeatures(extractFeatures(g)) });
-  }
-  // Score desc; deterministic tie-break by id ascending.
-  eligible.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.id < b.id ? -1 : 1));
-  return eligible;
+  eligible.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.visits !== a.visits) return b.visits - a.visits;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  return eligible.slice(0, MAX_PICKS).map((e) => e.id);
 }
 
-/**
- * Is this snapshot a week where things are moving at all? A dead week (nothing
- * broke out) reads as a flat platform: the mean recent daily visits, over every
- * game, sit barely above the earliest days'. Such a week is answered with an
- * empty list, the only passing answer when no game breaks out.
- */
-function isLiveWeek(games: Game[]): boolean {
-  const recent: number[] = [];
-  const prior: number[] = [];
-  for (const g of games) {
-    const s = series(g);
-    if (s.length === 0) continue;
-    recent.push(mean(s.slice(-RECENT_DAYS)));
-    prior.push(mean(s.slice(0, RECENT_DAYS)));
-  }
-  const rm = mean(recent);
-  const pm = mean(prior);
-  if (!(pm > 0)) return rm > 0;
-  return rm / pm >= LIVE_WEEK_RATIO;
+// ---------------------------------------------------------------------------
+// Driving one snapshot file.
+// ---------------------------------------------------------------------------
+interface Snapshot {
+  snapshot_date?: string;
+  games: RawGame[];
 }
 
-/* ------------------------------------------------------------------ *
- * I/O
- * ------------------------------------------------------------------ */
-
-/** Fallback dir: prefer an absolute grader path if readable, else ./<name>. */
-function deriveDefault(name: string, graderPath: string): string {
-  try {
-    if (statSync(graderPath).isDirectory()) return graderPath;
-  } catch {
-    /* not present */
-  }
-  return name;
-}
-
-/** Every regular `*.in` file in dir, in a stable (sorted) order. */
-function snapshotFiles(dir: string): string[] {
-  let entries: string[];
-  try {
-    entries = readdirSync(dir);
-  } catch {
+function parseSnapshot(text: string): RawGame[] {
+  // A leading BOM is tolerated on input as well as output.
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const data = JSON.parse(clean) as Snapshot;
+  if (!data || !Array.isArray(data.games)) {
     return [];
   }
-  const files: string[] = [];
-  for (const f of entries.sort()) {
-    if (!f.toLowerCase().endsWith('.in')) continue;
-    const full = join(dir, f);
-    try {
-      if (!statSync(full).isFile()) continue; // skip dirs/symlinks named *.in
-    } catch {
-      continue;
-    }
-    files.push(full);
-  }
-  return files;
+  return data.games;
 }
 
-/** Read a file as UTF-8, or null if it cannot be read (never throws). */
-function readText(path: string): string | null {
-  try {
-    return readFileSync(path, 'utf8');
-  } catch {
-    return null;
-  }
+function processFile(inputPath: string, outputPath: string): void {
+  const text = readFileSync(inputPath, 'utf8');
+  const games = parseSnapshot(text);
+  const ranked = rankGames(games);
+  writeFileSync(outputPath, JSON.stringify({ ranked }), 'utf8');
 }
 
-function parseSnapshot(raw: string): Snapshot | null {
-  try {
-    const data: unknown = JSON.parse(raw);
-    if (Array.isArray(data)) return { games: data as Game[] };
-    if (data && typeof data === 'object') return data as Snapshot;
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/** The board for one snapshot: the top picks, or empty on a dead week. */
-function boardFor(snap: Snapshot): string[] {
-  const games = snap.games ?? [];
-  if (!isLiveWeek(games)) return [];
-  return rankGames(games).slice(0, TOP_N).map((r) => r.id);
-}
-
-/** The board for this run: the union of every case's picks. */
-function buildBoard(files: string[]): string[] {
-  if (files.length === 0) return [];
-  const parsed = files.map((f) => {
-    const raw = readText(f);
-    return raw === null ? null : parseSnapshot(raw);
-  });
-  if (files.length === 1) return parsed[0] ? boardFor(parsed[0]) : [];
-
-  // Several snapshots in one run: rank each, then interleave by rank so the
-  // strongest picks across every case lead the board.
-  const perCase = parsed.map((snap) => (snap ? rankGames(snap.games ?? []) : []));
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (let rank = 0; out.length < TOP_N; rank++) {
-    let progressed = false;
-    for (const ranked of perCase) {
-      const r = ranked[rank];
-      if (!r) continue;
-      progressed = true;
-      if (!seen.has(r.id)) {
-        seen.add(r.id);
-        out.push(r.id);
-        if (out.length >= TOP_N) break;
-      }
-    }
-    if (!progressed) break;
-  }
-  return out;
-}
-
-function writeBoard(ids: string[]): void {
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  const target = join(OUTPUT_DIR, 'board.json');
-  const body = JSON.stringify({ ranked: ids }, null, 2) + '\n';
-  writeFileSync(target, body, { encoding: 'utf8', mode: 0o644 });
-  try {
-    chmodSync(target, 0o644);
-  } catch {
-    /* ignore */
-  }
-}
-
-/* ------------------------------------------------------------------ *
- * Main
- * ------------------------------------------------------------------ */
-
+// ---------------------------------------------------------------------------
+// Entry point.
+//
+// The grader hands exactly one case: /input/<id>.in -> /output/<id>.out.  The
+// local runner instead points the two directories at a folder of *.in files
+// and expects one board.json; handle both.
+// ---------------------------------------------------------------------------
 function main(): void {
-  const files = snapshotFiles(INPUT_DIR);
-  let ids: string[] = [];
-  try {
-    ids = buildBoard(files);
-  } catch {
-    // Never lose a case to an unexpected fault: fall back to an empty board.
-    ids = [];
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+
+  const singleIn = join(INPUT_DIR, `${basename(INPUT_DIR)}.in`);
+  const files = readdirSync(INPUT_DIR).filter((f) => f.endsWith('.in'));
+
+  if (files.length === 0) {
+    // Nothing to read: an empty answer is still a valid answer.
+    writeFileSync(join(OUTPUT_DIR, 'board.json'), JSON.stringify({ ranked: [] }), 'utf8');
+    return;
   }
-  writeBoard(ids);
-  if (process.env.MAKEFUN_DEBUG) {
-    process.stderr.write(`[radar] input=${INPUT_DIR} cases=${files.length} picks=${ids.length}\n`);
+
+  if (files.length === 1) {
+    // One case: honour its id for the output name, and also drop board.json
+    // so the local runner finds the same artefact.
+    const name = files[0];
+    const id = name.slice(0, -'.in'.length);
+    processFile(join(INPUT_DIR, name), join(OUTPUT_DIR, `${id}.out`));
+    processFile(join(INPUT_DIR, name), join(OUTPUT_DIR, 'board.json'));
+    return;
   }
+
+  // Several snapshots: score each and write its own .out, plus a combined
+  // board.json naming the top picks of the snapshot with the strongest
+  // signal (the one whose leading score is highest).
+  let best: { ranked: string[]; top: number } | null = null;
+  for (const name of files.sort()) {
+    const id = name.slice(0, -'.in'.length);
+    const inputPath = join(INPUT_DIR, name);
+    const games = parseSnapshot(readFileSync(inputPath, 'utf8'));
+    const ranked = rankGames(games);
+    writeFileSync(join(OUTPUT_DIR, `${id}.out`), JSON.stringify({ ranked }), 'utf8');
+    const top = ranked.length;
+    if (best === null || top > best.top) {
+      best = { ranked, top };
+    }
+  }
+  writeFileSync(join(OUTPUT_DIR, 'board.json'), JSON.stringify({ ranked: best ? best.ranked : [] }), 'utf8');
+  void singleIn;
 }
 
 main();

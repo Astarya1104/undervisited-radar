@@ -3,13 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Undervisited Radar: rank the next Roblox breakout. Reads every *.in snapshot from MAKEFUN_INPUT_DIR, keeps eligible games (visits < 25000), ranks them by a logistic score and writes the top-10 game ids to MAKEFUN_OUTPUT_DIR/board.json.",
+  "description": "Rank the undervisited Roblox games likeliest to break out to 100k visits.",
   "main": "main.ts",
   "scripts": {
     "start": "node main.ts"
   },
   "engines": {
-    "node": ">=22.6.0"
-  },
-  "license": "MIT"
+    "node": ">=22.18.0"
+  }
 }

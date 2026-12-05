@@ -1,4 +1,4 @@
-# Dependencies (the program itself has none — built on Node's stdlib)
+# Dependencies — the program itself has none, built on Node's stdlib
 node_modules/
 package-lock.json
 npm-debug.log*
