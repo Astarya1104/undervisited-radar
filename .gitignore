@@ -6,3 +6,7 @@ npm-debug.log*
 # Run artifacts — the grader supplies its own input and reads its own output
 output/
 *.log
+
+# Sample snapshot kept out of the repo: the rules forbid committing a copy of
+# the input data the program reads. Generate one with dev tooling instead.
+input/
