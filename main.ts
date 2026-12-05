@@ -10,10 +10,12 @@
  *   - Each game carries: id, name, creator, visits (total), favorites,
  *     avg_session_min, days_since_release and daily_visits (the last 14 days,
  *     oldest first).
- *   - Keeps only eligible games (visits < 25000), extracts per-game features
- *     from daily_visits, visits, favorites, avg_session_min and
- *     days_since_release, ranks them by a logistic score, and writes the top-10
- *     game ids, best first, as {"ranked":[...]} to $MAKEFUN_OUTPUT_DIR/board.json.
+ *   - Keeps only eligible games (visits strictly under 25000), extracts
+ *     per-game features from daily_visits, visits, favorites, avg_session_min
+ *     and days_since_release, ranks them by a logistic score, and writes the
+ *     top game ids, best first, as {"ranked":[...]} to
+ *     $MAKEFUN_OUTPUT_DIR/board.json. The board carries the smaller of ten ids
+ *     and the number of eligible games (never padded to ten).
  *
  * Deterministic: the same input bytes always produce a byte-identical
  * board.json (no clock, no unseeded randomness). Offline; stdlib only.
@@ -31,7 +33,11 @@ import { join } from 'node:path';
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? deriveDefault('input', '/input');
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? deriveDefault('output', '/output');
 
-/** Eligibility gate: only games under this many total visits are ranked. */
+/**
+ * Eligibility gate: strictly under this many total visits. The comparison is
+ * strict (`visits < MAX_VISITS`), so a game sitting exactly at 25_000 is
+ * ineligible — the boundary is "under 25,000", not "at or under".
+ */
 const MAX_VISITS = 25_000;
 /** How many ids the board carries. */
 const TOP_N = 10;
@@ -39,8 +45,22 @@ const TOP_N = 10;
 const RECENT_DAYS = 3;
 /** Taper used when saturating counts: n / (n + half). */
 const SOFT_HALF = 2;
-/** A recent window this dominated by one day is a spike, not a climb. */
-const SPIKE_BALANCED = 0.5;
+/**
+ * A recent window this dominated by one day is a spike, not a climb.
+ * Tightened to 1/RECENT_DAYS: a perfectly even 3-day window already sits at
+ * ~1/3, so *any* lean past an even split now registers as spike pressure
+ * instead of only a >50% one-day share. This keeps a single spike day from
+ * dominating the score.
+ */
+const SPIKE_BALANCED = 1 / RECENT_DAYS;
+/** Exponent on the spike excess: >1 makes the penalty bite hard for bad leans. */
+const SPIKE_GAMMA = 1.8;
+/**
+ * Favorite-to-visit ratio (favorites / visits) below which a game's audience is
+ * judged abnormally disloyal — the "played but not kept" pattern that does not
+ * compound into a breakout. Above it the penalty tapers to zero.
+ */
+const LOW_LOYALTY_FLOOR = 0.02;
 
 /**
  * Hardcoded logistic coefficients. The grader rewards rank order, so the sign
@@ -54,8 +74,8 @@ const WEIGHTS: Record<Feature, number> = {
   trend: 4.2,
   // momentum: robust recent level vs the prior mean, log-scaled
   momentum: 1.3,
-  // spike penalty: how much the recent window rides on one day
-  spike: -3.6,
+  // spike penalty: how much the recent window rides on one day (tightened)
+  spike: -5.2,
   // consistency: share of up-days (a genuine climb, not jitter)
   consistency: 1.25,
   // newness: fresher titles climb faster, but too fresh is noise
@@ -64,6 +84,8 @@ const WEIGHTS: Record<Feature, number> = {
   session: 0.8,
   // loyalty: favorites per daily visit
   loyalty: 0.65,
+  // hard penalty: abnormally low favorites / visits (played, not kept)
+  lowLoyalty: -3.0,
 };
 
 type Feature =
@@ -75,7 +97,8 @@ type Feature =
   | 'consistency'
   | 'freshness'
   | 'session'
-  | 'loyalty';
+  | 'loyalty'
+  | 'lowLoyalty';
 
 const FEATURE_ORDER: Feature[] = [
   'bias',
@@ -87,6 +110,7 @@ const FEATURE_ORDER: Feature[] = [
   'freshness',
   'session',
   'loyalty',
+  'lowLoyalty',
 ];
 
 /* ------------------------------------------------------------------ *
@@ -156,6 +180,11 @@ function median(xs: number[]): number {
 function softSat(n: number, half = SOFT_HALF): number {
   const x = Math.max(0, n);
   return x / (x + half);
+}
+
+/** Safe ratio a / b, returning 0 when b is 0 or non-finite. */
+function ratio(a: number, b: number): number {
+  return b > 0 ? num(a, 0) / b : 0;
 }
 
 /**
@@ -238,7 +267,13 @@ function extractFeatures(game: Game): Record<Feature, number> {
   const recentSum = recent.reduce((a, b) => a + b, 0);
   const recentMax = recent.length ? Math.max(...recent) : 0;
   const spikeShare = recentSum > 0 ? recentMax / recentSum : recentMax > 0 ? 1 : 0;
-  const spike = clamp((spikeShare - SPIKE_BALANCED) / (1 - SPIKE_BALANCED), 0, 1);
+  // Excess over a balanced window, gamma-sharpened so a near-single-day burst
+  // saturates fast and cannot be offset by the other features.
+  const spike = clamp(
+    Math.pow(clamp((spikeShare - SPIKE_BALANCED) / (1 - SPIKE_BALANCED), 0, 1), SPIKE_GAMMA),
+    0,
+    1,
+  );
 
   // Rate vs the bar: how close the robust recent level is to a breakout pace.
   const logRecentRate = clamp(Math.log1p(recentLevel) - Math.log1p(MAX_VISITS / 30), -3, 2);
@@ -253,6 +288,12 @@ function extractFeatures(game: Game): Record<Feature, number> {
   const baseLevel = recentLevel > 0 ? recentLevel : mean(series) || 1;
   const loyalty = softSat(favorites / Math.max(1, baseLevel), 1);
 
+  // Hard penalty: favorites / visits. A ratio below LOW_LOYALTY_FLOOR means the
+  // audience plays and leaves — abnormal and unlikely to break out — so the
+  // term rises to 1 as the ratio falls to zero and clamps away to 0 at the floor.
+  const favRatio = ratio(game.visits, favorites);
+  const lowLoyalty = clamp((LOW_LOYALTY_FLOOR - favRatio) / LOW_LOYALTY_FLOOR, 0, 1);
+
   return {
     bias: 1,
     logRecentRate,
@@ -263,6 +304,7 @@ function extractFeatures(game: Game): Record<Feature, number> {
     freshness,
     session: sessionF,
     loyalty,
+    lowLoyalty,
   };
 }
 
@@ -277,13 +319,18 @@ function score(features: Record<Feature, number>): number {
  * Ranking
  * ------------------------------------------------------------------ */
 
-/** Rank eligible games (visits < MAX_VISITS) by logistic score, best first. */
+/** Rank eligible games (visits strictly under MAX_VISITS) by logistic score, best first. */
 function rankGames(games: Game[]): Ranked[] {
   const eligible: Ranked[] = [];
   for (const g of games) {
     if (g == null || typeof g !== 'object') continue;
-    const visits = num(g.visits, 0);
-    if (!(visits < MAX_VISITS)) continue; // ineligible: 25k or more, or missing
+    // Eligibility requires a real, present visit count strictly under the bar:
+    // a missing/NaN/negative figure is not "under 25,000", it is unknown, so it
+    // is rejected rather than silently treated as 0.
+    const rawVisits = g.visits;
+    if (typeof rawVisits !== 'number' || !Number.isFinite(rawVisits) || rawVisits < 0) continue;
+    const visits = rawVisits;
+    if (!(visits < MAX_VISITS)) continue; // ineligible: 25k or more
     const id = g.id;
     if (id === undefined || id === null) continue;
     eligible.push({ id: String(id), score: score(extractFeatures(g)), visits });
@@ -297,8 +344,15 @@ function rankGames(games: Game[]): Ranked[] {
   return eligible;
 }
 
+/**
+ * The board's ids: the best `n` picks, or the whole (shorter) list when fewer
+ * than `n` games are eligible. The count is the smaller of TOP_N and the number
+ * of eligible games, so a run with, say, three eligible games returns three
+ * ids — never padded to ten with nothing.
+ */
 function topIds(ranked: Ranked[], n = TOP_N): string[] {
-  return ranked.slice(0, n).map((r) => r.id);
+  const count = Math.min(n, ranked.length);
+  return ranked.slice(0, count).map((r) => r.id);
 }
 
 /* ------------------------------------------------------------------ *
@@ -369,11 +423,16 @@ function buildBoard(files: string[]): string[] {
     return snap ? topIds(rankGames(snap.games ?? [])) : [];
   }
   // Several snapshots: rank each, then interleave by rank so the strongest picks
-  // across every case lead the board.
+  // across every case lead the board. The cap is the smaller of TOP_N and the
+  // number of distinct eligible games available — if only, say, six games are
+  // eligible across all cases, the board carries six picks, not ten.
   const perCase = parsed.map((snap) => (snap ? rankGames(snap.games ?? []) : []));
   const seen = new Set<string>();
+  for (const ranked of perCase) for (const r of ranked) seen.add(r.id);
+  const cap = Math.min(TOP_N, seen.size);
   const out: string[] = [];
-  for (let rank = 0; out.length < TOP_N; rank++) {
+  seen.clear();
+  for (let rank = 0; out.length < cap; rank++) {
     let progressed = false;
     for (const ranked of perCase) {
       const r = ranked[rank];
@@ -382,7 +441,7 @@ function buildBoard(files: string[]): string[] {
       if (!seen.has(r.id)) {
         seen.add(r.id);
         out.push(r.id);
-        if (out.length >= TOP_N) break;
+        if (out.length >= cap) break;
       }
     }
     if (!progressed) break;

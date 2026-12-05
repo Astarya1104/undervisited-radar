@@ -51,8 +51,10 @@ contributes no picks. `MAKEFUN_INPUT_DIR` falls back to `/input`, then `./input`
 }
 ```
 
-`ranked` lists at most **ten** ids, strongest pick first; only games with
-`visits < 25000` may appear.
+`ranked` lists the strongest pick first; it carries the smaller of **ten** ids
+and the number of eligible games (so fewer than ten when few games qualify), and
+only games with `visits < 25000` — strictly under — may appear. A game sitting
+exactly at 25,000 visits is ineligible.
 
 ## How it ranks
 
@@ -69,11 +71,20 @@ handcoded coefficients on these features, then sorted descending:
 | `freshness`     | days since release, peaking at a young-but-not-brand-new title   |
 | `session`       | average session length — stickier games compound                 |
 | `loyalty`       | favorites per daily visit                                        |
+| `lowLoyalty`    | **hard penalty** when `favorites / visits` is abnormally low     |
 
-The robust `trend` and the `spike` penalty separate a genuine climb from a
-one-day viral burst — the failure mode the brief calls out. With several `*.in`
-files present, each is ranked then interleaved by rank so the strongest picks
-across every case lead the board.
+The robust `trend` and the tightened `spike` penalty separate a genuine climb
+from a one-day viral burst — the failure mode the brief calls out. The `spike`
+term treats an even recent window as the baseline, so *any* lean toward one day
+is penalized and a single spike day cannot dominate the score. A game whose
+`favorites / visits` sits below the floor (played but not kept) takes a hard
+`lowLoyalty` penalty on top. With several `*.in` files present, each is ranked
+then interleaved by rank so the strongest picks across every case lead the
+board.
+
+The board carries the smaller of ten ids and the number of eligible games:
+a snapshot with three eligible games yields three picks, never ten with the
+extra slots padded by nothing.
 
 ## Run it
 
