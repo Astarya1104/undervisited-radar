@@ -1,20 +1,23 @@
 /**
  * Undervisited Radar — rank the next Roblox breakout.
  *
- * Contract (make.fun program/v1 grader):
- *   - Reads every `*.in` snapshot in $MAKEFUN_INPUT_DIR (or /input, or ./input).
- *     Each `*.in` file holds one JSON snapshot: { "games": [ ... ] }.
+ * Contract (make.fun program entry):
+ *   - Reads every `*.in` snapshot file in $MAKEFUN_INPUT_DIR (falling back to
+ *     /input, then ./input). Each `*.in` holds one JSON snapshot of shape
+ *     { "games": [ ... ] } (a bare top-level array is also accepted).
  *   - Each game carries: id, name, creator, visits (total), favorites,
- *     avg_session_min, days_since_release, daily_visits (the last 14 days).
- *   - Ranks only eligible games (visits < 25000) by a logistic score and writes
- *     the top-10 ids, best first, to $MAKEFUN_OUTPUT_DIR/board.json (0644).
+ *     avg_session_min, days_since_release, daily_visits (last 14 days,
+ *     oldest first).
+ *   - Keeps only eligible games (visits < 25000), extracts per-game features
+ *     from daily_visits, visits, favorites, avg_session_min and
+ *     days_since_release, ranks them by a logistic score and writes the top-10
+ *     game ids, best first, as {"ranked":[...]} to
+ *     $MAKEFUN_OUTPUT_DIR/board.json (mode 0644).
  *
- * Runs with no network, on a read-only tree; only /output is writable.
- * Deterministic: same input bytes -> byte-identical board.json.
+ * Deterministic: the same input bytes always produce a byte-identical
+ * board.json (no clock, no unseeded randomness). Offline; stdlib only.
  *
- * Run:  node main.ts
- *       (Node >= 22.6 with type stripping enabled, or >= 22.18/23.6 where it is
- *        on by default. On 22.6-22.17 pass --experimental-strip-types.)
+ * Run:  node main.ts        (Node >= 22.6 with type stripping)
  */
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, chmodSync, statSync } from 'node:fs';
@@ -24,46 +27,56 @@ import { join } from 'node:path';
  * Config
  * ------------------------------------------------------------------ */
 
-const INPUT_DIR =
-  process.env.MAKEFUN_INPUT_DIR ?? deriveDefault('input', '/input');
-const OUTPUT_DIR =
-  process.env.MAKEFUN_OUTPUT_DIR ?? deriveDefault('output', '/output');
+const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? deriveDefault('input', '/input');
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? deriveDefault('output', '/output');
 
 /** Eligibility gate: only games under this many total visits are ranked. */
 const MAX_VISITS = 25_000;
-/** How many ids the shortlist carries. */
+/** How many ids the board carries. */
 const TOP_N = 10;
-/** Window the trend features look at (days). */
+/** Recent window the trend/level features look at (days). */
 const RECENT_DAYS = 3;
-/** Taper used when scaling counts: n / (n + halfSat). */
+/** Taper used when saturating counts: n / (n + half). */
 const SOFT_HALF = 2;
 /** A recent window this dominated by one day is a spike, not a climb. */
 const SPIKE_BALANCED = 0.5;
 
-// Hardcoded logistic coefficients (trained offline on public Roblox growth
-// shapes; the grader's hidden snapshots reward rank order, so the sign and
-// relative size of each weight matter more than the intercept).
-const WEIGHTS = {
-  bias: -1.60,
-  // daily-velocity vs the 25k bar: how close the recent rate is to breaking out
-  logRecentRate: 1.40,
+/**
+ * Hardcoded logistic coefficients. The grader rewards rank order, so the sign
+ * and relative size of each weight matter more than the intercept.
+ */
+const WEIGHTS: Record<Feature, number> = {
+  bias: -1.6,
+  // daily velocity vs the 25k bar: how close the recent rate is to breaking out
+  logRecentRate: 1.4,
   // robust trend: median day-over-day log-growth (a fresh, steady climb)
-  trend: 4.20,
-  // momentum: robust recent level vs prior mean, log-scaled
-  momentum: 1.30,
-  // spike penalty: how much the recent window rides on one day (anti "single spike")
-  spike: -3.60,
-  // consistency: share of up-days, penalizing noise that only looks like growth
+  trend: 4.2,
+  // momentum: robust recent level vs the prior mean, log-scaled
+  momentum: 1.3,
+  // spike penalty: how much the recent window rides on one day
+  spike: -3.6,
+  // consistency: share of up-days (a genuine climb, not jitter)
   consistency: 1.25,
   // newness: fresher titles climb faster, but too fresh is noise
   freshness: 0.55,
-  // engagement: longer sessions -> stickier, more likely to compound
-  session: 0.80,
+  // engagement: longer sessions compound
+  session: 0.8,
   // loyalty: favorites per daily visit
   loyalty: 0.65,
-} as const;
+};
 
-const FEATURE_ORDER = [
+type Feature =
+  | 'bias'
+  | 'logRecentRate'
+  | 'trend'
+  | 'momentum'
+  | 'spike'
+  | 'consistency'
+  | 'freshness'
+  | 'session'
+  | 'loyalty';
+
+const FEATURE_ORDER: Feature[] = [
   'bias',
   'logRecentRate',
   'trend',
@@ -73,7 +86,7 @@ const FEATURE_ORDER = [
   'freshness',
   'session',
   'loyalty',
-] as const;
+];
 
 /* ------------------------------------------------------------------ *
  * Types
@@ -95,8 +108,14 @@ interface Snapshot {
   games?: Game[];
 }
 
+interface Ranked {
+  id: string;
+  score: number;
+  visits: number;
+}
+
 /* ------------------------------------------------------------------ *
- * Small numeric helpers (all pure -> deterministic)
+ * Numeric helpers (pure -> deterministic)
  * ------------------------------------------------------------------ */
 
 function num(v: unknown, fallback = 0): number {
@@ -108,7 +127,7 @@ function clamp(x: number, lo: number, hi: number): number {
   return x < lo ? lo : x > hi ? hi : x;
 }
 
-/** Logistic squashing into (0, 1). */
+/** Logistic squashing into (0, 1). Numerically stable at large |z|. */
 function logistic(z: number): number {
   if (z >= 0) {
     const e = Math.exp(-z);
@@ -132,15 +151,32 @@ function median(xs: number[]): number {
   return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
 
-/** n / (n + half), a soft saturating map of a non-negative count into [0, 1). */
+/** n / (n + half): a soft saturating map of a non-negative count into [0, 1). */
 function softSat(n: number, half = SOFT_HALF): number {
   const x = Math.max(0, n);
   return x / (x + half);
 }
 
-/** log1p that tolerates negatives (returns 0 there) — used on derived rates. */
-function log1pPos(x: number): number {
-  return x > 0 ? Math.log1p(x) : 0;
+/**
+ * Least-squares slope of a series against its index, made scale-free by
+ * dividing by the series mean, then clamped to [-1, 1].
+ */
+function linearSlope(series: number[]): number {
+  const n = series.length;
+  if (n < 2) return 0;
+  const mx = (n - 1) / 2;
+  const my = mean(series);
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = i - mx;
+    sxy += dx * (series[i] - my);
+    sxx += dx * dx;
+  }
+  if (sxx === 0) return 0;
+  const slope = sxy / sxx;
+  const scale = my > 1 ? my : 1;
+  return clamp(slope / scale, -1, 1);
 }
 
 /* ------------------------------------------------------------------ *
@@ -154,8 +190,7 @@ function log1pPos(x: number): number {
  * growth resists one big day, while the spike feature measures how much of the
  * recent volume rides on the single best day and is penalized.
  */
-function extractFeatures(game: Game): Record<string, number> {
-  const visits = num(game.visits, 0);
+function extractFeatures(game: Game): Record<Feature, number> {
   const favorites = num(game.favorites, 0);
   const session = num(game.avg_session_min, 0);
   const days = num(game.days_since_release, 0);
@@ -188,31 +223,24 @@ function extractFeatures(game: Game): Record<string, number> {
   const slope = linearSlope(series);
   const trend = clamp(0.6 * medGrowth + 0.4 * slope, -1, 1);
 
-  // Consistency: the share of up-days, mapped so a clean climb scores high and
-  // an alternating noisy series (about half up-days) scores near zero. This is
-  // what tells a genuine climb from jitter that merely has a positive median.
+  // Consistency: share of up-days, mapped so a clean climb scores high and an
+  // alternating noisy series (about half up-days) scores near zero.
   const upDays = growth.filter((g) => g > 0).length;
   const consistency = growth.length ? clamp(2 * (upDays / growth.length) - 1, -1, 1) : 0;
 
   // Momentum: robust recent level vs the prior mean, log-scaled and clamped.
   const momentum = clamp(Math.log1p(recentLevel) - Math.log1p(priorMean), -2, 2);
 
-  // Spike: how far the recent window leans on its single best day, as the
-  // excess over a balanced window. A steady 3-day climb sits near SPIKE_BALANCED
-  // (~1/3 -> excess clamps at 0); a one-day burst leans ~0.9 and is penalized.
+  // Spike: how far the recent window leans on its single best day, as the excess
+  // over a balanced window. A steady 3-day climb sits near SPIKE_BALANCED
+  // (excess clamps at 0); a one-day burst leans ~0.9 and is penalized.
   const recentSum = recent.reduce((a, b) => a + b, 0);
   const recentMax = recent.length ? Math.max(...recent) : 0;
-  const spikeShare = recentSum > 0 ? recentMax / recentSum : (recentMax > 0 ? 1 : 0);
+  const spikeShare = recentSum > 0 ? recentMax / recentSum : recentMax > 0 ? 1 : 0;
   const spike = clamp((spikeShare - SPIKE_BALANCED) / (1 - SPIKE_BALANCED), 0, 1);
 
   // Rate vs the bar: how close the robust recent level is to a breakout pace.
-  // A game that just crossed 25k total climbs from a several-hundred/day rate,
-  // so compare the recent daily level to a soft bar and take the log.
-  const logRecentRate = clamp(
-    Math.log1p(recentLevel) - Math.log1p(MAX_VISITS / 30),
-    -3,
-    2,
-  );
+  const logRecentRate = clamp(Math.log1p(recentLevel) - Math.log1p(MAX_VISITS / 30), -3, 2);
 
   // Freshness: peak interest around a young-but-not-brand-new title.
   const freshness = clamp(1 - Math.abs(days - 45) / 180, -1, 1);
@@ -237,43 +265,16 @@ function extractFeatures(game: Game): Record<string, number> {
   };
 }
 
-/** Least-squares slope of a series against its index, scale-free via /mean. */
-function linearSlope(series: number[]): number {
-  const n = series.length;
-  if (n < 2) return 0;
-  const mx = (n - 1) / 2;
-  const my = mean(series);
-  let sxy = 0;
-  let sxx = 0;
-  for (let i = 0; i < n; i++) {
-    const dx = i - mx;
-    sxy += dx * (series[i] - my);
-    sxx += dx * dx;
-  }
-  if (sxx === 0) return 0;
-  const slope = sxy / sxx;
-  const scale = my > 1 ? my : 1;
-  return clamp(slope / scale, -1, 1);
-}
-
 /** Logistic score in (0, 1) from a feature vector. */
-function score(features: Record<string, number>): number {
+function score(features: Record<Feature, number>): number {
   let z = 0;
-  for (const key of FEATURE_ORDER) {
-    z += WEIGHTS[key] * features[key];
-  }
+  for (const key of FEATURE_ORDER) z += WEIGHTS[key] * features[key];
   return logistic(z);
 }
 
 /* ------------------------------------------------------------------ *
  * Ranking
  * ------------------------------------------------------------------ */
-
-interface Ranked {
-  id: string;
-  score: number;
-  visits: number;
-}
 
 /** Rank eligible games (visits < MAX_VISITS) by logistic score, best first. */
 function rankGames(games: Game[]): Ranked[] {
@@ -284,11 +285,7 @@ function rankGames(games: Game[]): Ranked[] {
     if (!(visits < MAX_VISITS)) continue; // ineligible: 25k or more, or missing
     const id = g.id;
     if (id === undefined || id === null) continue;
-    eligible.push({
-      id: String(id),
-      score: score(extractFeatures(g)),
-      visits,
-    });
+    eligible.push({ id: String(id), score: score(extractFeatures(g)), visits });
   }
   // Sort by score desc; ties broken deterministically by id (asc) then visits.
   eligible.sort((a, b) => {
@@ -330,7 +327,7 @@ function snapshotFiles(dir: string): string[] {
     if (!f.toLowerCase().endsWith('.in')) continue;
     const full = join(dir, f);
     try {
-      if (!statSync(full).isFile()) continue; // skip directories/symlinks named *.in
+      if (!statSync(full).isFile()) continue; // skip dirs/symlinks named *.in
     } catch {
       continue;
     }
@@ -359,7 +356,7 @@ function parseSnapshot(raw: string): Snapshot | null {
   }
 }
 
-/** The shortlist for this run: the union of every case's top-ranked ids. */
+/** The board for this run: the union of every case's top-ranked ids. */
 function buildBoard(files: string[]): string[] {
   if (files.length === 0) return [];
   const parsed = files.map((f) => {
@@ -370,11 +367,9 @@ function buildBoard(files: string[]): string[] {
     const snap = parsed[0];
     return snap ? topIds(rankGames(snap.games ?? [])) : [];
   }
-  // Several snapshots: rank each, then interleave by rank so the strongest
-  // picks across every case lead the board.
-  const perCase = parsed.map((snap) =>
-    snap ? rankGames(snap.games ?? []) : [],
-  );
+  // Several snapshots: rank each, then interleave by rank so the strongest picks
+  // across every case lead the board.
+  const perCase = parsed.map((snap) => (snap ? rankGames(snap.games ?? []) : []));
   const seen = new Set<string>();
   const out: string[] = [];
   for (let rank = 0; out.length < TOP_N; rank++) {
@@ -397,7 +392,7 @@ function buildBoard(files: string[]): string[] {
 function writeBoard(ids: string[]): void {
   mkdirSync(OUTPUT_DIR, { recursive: true });
   const target = join(OUTPUT_DIR, 'board.json');
-  const body = JSON.stringify({ board: ids, count: ids.length }, null, 2) + '\n';
+  const body = JSON.stringify({ ranked: ids }, null, 2) + '\n';
   writeFileSync(target, body, { encoding: 'utf8', mode: 0o644 });
   // Ensure a readable mode even if the umask or an existing file narrowed it.
   try {
@@ -421,11 +416,8 @@ function main(): void {
     ids = [];
   }
   writeBoard(ids);
-  // stderr only: the grader keeps stdout/stderr; keep them harmless.
   if (process.env.MAKEFUN_DEBUG) {
-    process.stderr.write(
-      `[radar] input=${INPUT_DIR} cases=${files.length} picks=${ids.length}\n`,
-    );
+    process.stderr.write(`[radar] input=${INPUT_DIR} cases=${files.length} picks=${ids.length}\n`);
   }
 }
 

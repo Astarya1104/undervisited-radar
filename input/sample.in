@@ -38,37 +38,37 @@
       "favorites": 40,
       "avg_session_min": 3.0,
       "days_since_release": 300,
-      "daily_visits": [200, 198, 205, 199, 201, 203, 197, 200, 202, 199, 201, 200, 198, 202]
+      "daily_visits": [200, 198, 202, 199, 201, 200, 198, 203, 199, 201, 200, 202, 199, 200]
     },
     {
       "id": "1005",
-      "name": "Fresh Rocket",
+      "name": "Fresh Accelerator",
       "creator": "studio_e",
-      "visits": 9000,
-      "favorites": 800,
-      "avg_session_min": 18.0,
-      "days_since_release": 12,
-      "daily_visits": [120, 240, 380, 560, 780, 1050, 1400, 1800, 2300, 2900, 3600, 4400, 5400, 6600]
+      "visits": 9200,
+      "favorites": 640,
+      "avg_session_min": 12.5,
+      "days_since_release": 24,
+      "daily_visits": [180, 240, 320, 420, 560, 720, 900, 1150, 1450, 1800, 2250, 2800, 3500, 4300]
     },
     {
       "id": "1006",
-      "name": "Declining Fad",
+      "name": "Burst Then Fade",
       "creator": "studio_f",
-      "visits": 15000,
-      "favorites": 500,
-      "avg_session_min": 6.0,
-      "days_since_release": 90,
-      "daily_visits": [2600, 2400, 2200, 2000, 1850, 1700, 1550, 1400, 1300, 1200, 1100, 1000, 950, 900]
+      "visits": 12000,
+      "favorites": 420,
+      "avg_session_min": 5.0,
+      "days_since_release": 50,
+      "daily_visits": [400, 450, 500, 560, 620, 700, 5000, 5200, 4800, 4200, 3600, 3000, 2500, 2100]
     },
     {
       "id": "1007",
-      "name": "Tiny New",
+      "name": "Quiet Steady Small",
       "creator": "studio_g",
-      "visits": 800,
-      "favorites": 60,
-      "avg_session_min": 9.0,
-      "days_since_release": 5,
-      "daily_visits": [30, 50, 80, 120, 160, 210, 270, 340, 420, 510, 620, 740, 880, 1050]
+      "visits": 2400,
+      "favorites": 90,
+      "avg_session_min": 7.0,
+      "days_since_release": 21,
+      "daily_visits": [80, 90, 100, 110, 125, 140, 155, 175, 195, 220, 250, 280, 320, 360]
     },
     {
       "id": "1008",
@@ -92,28 +92,8 @@
     },
     {
       "id": "1010",
-      "name": "Burst Then Fade",
-      "creator": "studio_j",
-      "visits": 12000,
-      "favorites": 420,
-      "avg_session_min": 5.0,
-      "days_since_release": 50,
-      "daily_visits": [400, 450, 500, 560, 620, 700, 5000, 5200, 4800, 4200, 3600, 3000, 2500, 2100]
-    },
-    {
-      "id": "1011",
-      "name": "Quiet Steady Small",
-      "creator": "studio_k",
-      "visits": 2400,
-      "favorites": 90,
-      "avg_session_min": 7.0,
-      "days_since_release": 21,
-      "daily_visits": [80, 90, 100, 110, 125, 140, 155, 175, 195, 220, 250, 280, 320, 360]
-    },
-    {
-      "id": "1012",
       "name": "Erratic Noise",
-      "creator": "studio_l",
+      "creator": "studio_j",
       "visits": 5000,
       "favorites": 150,
       "avg_session_min": 6.0,
