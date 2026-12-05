@@ -1,23 +1,24 @@
 /**
  * Undervisited Radar — rank the next Roblox breakout.
  *
- * Contract (make.fun program entry):
- *   - Reads every `*.in` snapshot file in $MAKEFUN_INPUT_DIR (falling back to
+ * STEP 1 (first version).
+ *
+ * Contract:
+ *   - Reads every `*.in` snapshot file in $MAKEFUN_INPUT_DIR (falls back to
  *     /input, then ./input). Each `*.in` holds one JSON snapshot of shape
  *     { "games": [ ... ] } (a bare top-level array is also accepted).
  *   - Each game carries: id, name, creator, visits (total), favorites,
- *     avg_session_min, days_since_release, daily_visits (last 14 days,
+ *     avg_session_min, days_since_release and daily_visits (the last 14 days,
  *     oldest first).
  *   - Keeps only eligible games (visits < 25000), extracts per-game features
  *     from daily_visits, visits, favorites, avg_session_min and
- *     days_since_release, ranks them by a logistic score and writes the top-10
- *     game ids, best first, as {"ranked":[...]} to
- *     $MAKEFUN_OUTPUT_DIR/board.json (mode 0644).
+ *     days_since_release, ranks them by a logistic score, and writes the top-10
+ *     game ids, best first, as {"ranked":[...]} to $MAKEFUN_OUTPUT_DIR/board.json.
  *
  * Deterministic: the same input bytes always produce a byte-identical
  * board.json (no clock, no unseeded randomness). Offline; stdlib only.
  *
- * Run:  node main.ts        (Node >= 22.6 with type stripping)
+ * Run:  node main.ts     (Node >= 22.6, which strips the types)
  */
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, chmodSync, statSync } from 'node:fs';
@@ -394,7 +395,6 @@ function writeBoard(ids: string[]): void {
   const target = join(OUTPUT_DIR, 'board.json');
   const body = JSON.stringify({ ranked: ids }, null, 2) + '\n';
   writeFileSync(target, body, { encoding: 'utf8', mode: 0o644 });
-  // Ensure a readable mode even if the umask or an existing file narrowed it.
   try {
     chmodSync(target, 0o644);
   } catch {

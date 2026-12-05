@@ -1,4 +1,5 @@
 {
+  "snapshot_date": "2025-07-25",
   "games": [
     {
       "id": "1001",
@@ -14,91 +15,51 @@
       "id": "1002",
       "name": "One Day Spike",
       "creator": "studio_b",
-      "visits": 21000,
-      "favorites": 300,
-      "avg_session_min": 4.0,
-      "days_since_release": 120,
-      "daily_visits": [900, 880, 910, 870, 890, 900, 920, 880, 910, 900, 950, 900, 12000, 950]
+      "visits": 9200,
+      "favorites": 310,
+      "avg_session_min": 6.5,
+      "days_since_release": 12,
+      "daily_visits": [210, 190, 205, 220, 215, 240, 230, 260, 245, 270, 7200, 900, 640, 480]
     },
     {
       "id": "1003",
-      "name": "Already Big",
+      "name": "Fading Launch",
       "creator": "studio_c",
-      "visits": 48000,
-      "favorites": 5000,
-      "avg_session_min": 20.0,
-      "days_since_release": 200,
-      "daily_visits": [3000, 3100, 3200, 3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 4100, 4200, 4300]
+      "visits": 21000,
+      "favorites": 640,
+      "avg_session_min": 8.0,
+      "days_since_release": 9,
+      "daily_visits": [0, 0, 3200, 2800, 2400, 2050, 1780, 1500, 1310, 1180, 1020, 900, 810, 720]
     },
     {
       "id": "1004",
-      "name": "Flat and Quiet",
+      "name": "Big Old Game",
       "creator": "studio_d",
-      "visits": 3000,
-      "favorites": 40,
-      "avg_session_min": 3.0,
-      "days_since_release": 300,
-      "daily_visits": [200, 198, 202, 199, 201, 200, 198, 203, 199, 201, 200, 202, 199, 200]
+      "visits": 180000,
+      "favorites": 9000,
+      "avg_session_min": 12.3,
+      "days_since_release": 400,
+      "daily_visits": [4200, 4300, 4150, 4400, 4250, 4500, 4350, 4600, 4450, 4700, 4550, 4800, 4650, 4900]
     },
     {
       "id": "1005",
-      "name": "Fresh Accelerator",
+      "name": "Fresh Rising",
       "creator": "studio_e",
-      "visits": 9200,
-      "favorites": 640,
-      "avg_session_min": 12.5,
-      "days_since_release": 24,
-      "daily_visits": [180, 240, 320, 420, 560, 720, 900, 1150, 1450, 1800, 2250, 2800, 3500, 4300]
+      "visits": 6300,
+      "favorites": 520,
+      "avg_session_min": 16.2,
+      "days_since_release": 6,
+      "daily_visits": [0, 0, 0, 0, 0, 0, 0, 0, 40, 90, 180, 340, 620, 1100]
     },
     {
       "id": "1006",
-      "name": "Burst Then Fade",
+      "name": "Flat Small",
       "creator": "studio_f",
-      "visits": 12000,
-      "favorites": 420,
-      "avg_session_min": 5.0,
-      "days_since_release": 50,
-      "daily_visits": [400, 450, 500, 560, 620, 700, 5000, 5200, 4800, 4200, 3600, 3000, 2500, 2100]
-    },
-    {
-      "id": "1007",
-      "name": "Quiet Steady Small",
-      "creator": "studio_g",
-      "visits": 2400,
+      "visits": 3400,
       "favorites": 90,
-      "avg_session_min": 7.0,
-      "days_since_release": 21,
-      "daily_visits": [80, 90, 100, 110, 125, 140, 155, 175, 195, 220, 250, 280, 320, 360]
-    },
-    {
-      "id": "1008",
-      "name": "Exactly At Cap",
-      "creator": "studio_h",
-      "visits": 25000,
-      "favorites": 1500,
-      "avg_session_min": 15.0,
-      "days_since_release": 40,
-      "daily_visits": [1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300, 2400, 2500, 2600, 2700, 2800]
-    },
-    {
-      "id": "1009",
-      "name": "Mild Uptrend",
-      "creator": "studio_i",
-      "visits": 6000,
-      "favorites": 200,
-      "avg_session_min": 8.0,
-      "days_since_release": 60,
-      "daily_visits": [300, 310, 320, 330, 340, 350, 360, 380, 400, 420, 440, 470, 500, 540]
-    },
-    {
-      "id": "1010",
-      "name": "Erratic Noise",
-      "creator": "studio_j",
-      "visits": 5000,
-      "favorites": 150,
-      "avg_session_min": 6.0,
-      "days_since_release": 70,
-      "daily_visits": [300, 900, 250, 1100, 400, 800, 300, 1000, 500, 700, 350, 950, 450, 850]
+      "avg_session_min": 4.1,
+      "days_since_release": 80,
+      "daily_visits": [240, 245, 238, 250, 242, 247, 239, 251, 244, 249, 241, 248, 243, 246]
     }
   ]
 }

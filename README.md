@@ -1,94 +1,84 @@
 # Undervisited Radar: Rank the Next Roblox Breakout
 
-Rank the *undervisited* Roblox games most likely to become the next breakout.
-Built for make.fun's "Undervisited Radar" bounty.
+A small offline program that reads game snapshots, keeps the *undervisited*
+titles (`visits < 25000`) and ranks the ones most likely to blow up within the
+following 30 days.
 
 ## What it does
 
-`main.ts` is an offline program (no network, stdlib only) that reads one or more
-Roblox game snapshots, keeps the games that are eligible (`visits < 25000`),
-extracts a feature vector per game, ranks them by a logistic score and writes the
-top-10 game ids to `board.json`.
+`main.ts` is a deterministic, dependency-free Node.js program (stdlib only, no
+network). It reads every `*.in` snapshot file from `$MAKEFUN_INPUT_DIR`,
+extracts a feature vector per game from `daily_visits`, `visits`, `favorites`,
+`avg_session_min` and `days_since_release`, keeps only the eligible games
+(`visits < 25000`), ranks them by a logistic score and writes the top-10 game
+ids — best pick first — to `$MAKEFUN_OUTPUT_DIR/board.json`.
 
-- **Input:** every `*.in` file in `$MAKEFUN_INPUT_DIR` (falling back to `/input`,
-  then `./input`). Each `*.in` holds one JSON snapshot.
-- **Output:** `$MAKEFUN_OUTPUT_DIR/board.json` (falling back to `/output`, then
-  `./output`), a JSON object with the top-10 ranked game ids, best pick first.
+## Input
 
-## The contract
-
-### Input snapshot
-
-Each `*.in` file is one JSON snapshot with a `games` array:
+Each `*.in` file holds one JSON snapshot:
 
 ```json
 {
+  "snapshot_date": "2025-07-25",
   "games": [
     {
-      "id": "123456",
-      "name": "Obby Tower",
-      "creator": "someone",
+      "id": "1001",
+      "name": "Steady Climber",
+      "creator": "studio_a",
       "visits": 18400,
-      "favorites": 910,
-      "avg_session_min": 11.4,
-      "days_since_release": 26,
-      "daily_visits": [512, 566, 610, 655, 700, 748, 1290, 1420, 1600, 1710, 1805, 1890, 2010, 2260]
+      "favorites": 1200,
+      "avg_session_min": 14.0,
+      "days_since_release": 30,
+      "daily_visits": [520, 566, 610, 655, 700, 748, 820, 900, 1010, 1140, 1300, 1500, 1720, 1980]
     }
   ]
 }
 ```
 
-`daily_visits` is the last two weeks of daily visits (oldest first). A bare
+`daily_visits` is the last two weeks of daily counts, oldest first. A bare
 top-level `[...]` array is also accepted and treated as `{"games": [...]}`.
 Missing or malformed fields are treated as zero; a snapshot that does not parse
-contributes no picks.
+contributes no picks. `MAKEFUN_INPUT_DIR` falls back to `/input`, then `./input`.
 
-### Output
+## Output
 
-`board.json`:
+`board.json` under `$MAKEFUN_OUTPUT_DIR` (falling back to `/output`, then
+`./output`), mode `0644`:
 
 ```json
 {
-  "ranked": ["123456", "98765", "…up to ten ids…"]
+  "ranked": ["1005", "1001", "…up to ten ids…"]
 }
 ```
 
-`ranked` lists at most **ten** game ids, strongest pick first. Only games with
-**`visits < 25000`** are eligible to appear.
-
-### Environment (grader)
-
-The grader runs `node main.ts` with no network, a read-only repository, one case
-file read-only under `$MAKEFUN_INPUT_DIR` and an empty writable
-`$MAKEFUN_OUTPUT_DIR`. `board.json` is written mode `0644` so the grader can read
-it. Two runs on the same data produce byte-identical output (no wall-clock, no
-unseeded randomness).
+`ranked` lists at most **ten** ids, strongest pick first; only games with
+`visits < 25000` may appear.
 
 ## How it ranks
 
-Eligible games (`visits < 25000`) are scored with a logistic model,
-`score = σ(w · x)`, using hardcoded coefficients over features extracted from
-`daily_visits`, `visits`, `favorites`, `avg_session_min` and
-`days_since_release`, then sorted by score descending:
+Eligible games are scored with a logistic model, `score = σ(w · x)`, over
+handcoded coefficients on these features, then sorted descending:
 
-| feature         | signal                                                                   |
-| --------------- | ------------------------------------------------------------------------ |
-| `logRecentRate` | recent daily rate vs the 25k bar — how close the game is to breaking out  |
-| `trend`         | median day-over-day log growth blended with the fitted slope              |
-| `momentum`      | robust recent-3-day level vs the prior mean (log-scaled)                  |
-| `spike`         | share of recent volume in the single best day — **penalized**             |
-| `consistency`   | share of up-days — a genuine climb, not jitter                            |
-| `freshness`     | days since release, peaking at a young-but-not-brand-new title            |
-| `session`       | average session length — stickier games compound                          |
-| `loyalty`       | favorites per daily visit                                                 |
+| feature         | signal                                                          |
+| --------------- | --------------------------------------------------------------- |
+| `logRecentRate` | recent daily rate vs the 25k bar — how close to breaking out     |
+| `trend`         | median day-over-day log growth blended with the fitted slope     |
+| `momentum`      | robust recent-3-day level vs the prior mean, log-scaled          |
+| `spike`         | share of recent volume in the single best day — **penalized**    |
+| `consistency`   | share of up-days — a genuine climb, not jitter                   |
+| `freshness`     | days since release, peaking at a young-but-not-brand-new title   |
+| `session`       | average session length — stickier games compound                 |
+| `loyalty`       | favorites per daily visit                                        |
 
-The `trend` median and the `spike` penalty are what separate a genuine climb from
-a one-day viral burst, the failure mode the brief calls out.
+The robust `trend` and the `spike` penalty separate a genuine climb from a
+one-day viral burst — the failure mode the brief calls out. With several `*.in`
+files present, each is ranked then interleaved by rank so the strongest picks
+across every case lead the board.
 
 ## Run it
 
 ```bash
-# Node 22.6+ runs the TypeScript entrypoint directly (type stripping).
+# Node >= 22.6 runs the TypeScript entrypoint directly (type stripping).
 MAKEFUN_INPUT_DIR=./input MAKEFUN_OUTPUT_DIR=./output node main.ts
 cat ./output/board.json
 ```
