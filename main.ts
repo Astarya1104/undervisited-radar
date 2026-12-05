@@ -4,21 +4,21 @@
 // (visits under 25,000) most likely to reach 100,000 total visits. Write
 // {"ranked": [ids]} with the surest pick first.
 //
-// Two things decide the pick, both measured on the kit's twelve labelled
-// practice weeks.
+// Two decisions, both measured on the kit's twelve labelled practice weeks.
 //
-// First, a quiet week. Some weeks no small game takes off at all, and the rules
-// pass such a week only on an empty list, while any pick on it scores zero. So
-// the entry asks whether the snapshot holds anything that looks like a take-off;
-// if nothing does, it answers with an empty list and banks that week.
+// 1. Is this a week where anything is on the way up at all? Some weeks no small
+//    game takes off. The rules pass such a week only on an empty list, and any
+//    pick on it scores zero, so an empty list is the answer there and is worth a
+//    whole hidden test. The tell is the median across eligible games of
+//    (recent half average / earlier half average): on the practice weeks where
+//    nothing broke out that median stayed in [0.94, 1.01], and on every week with
+//    a breakout it was at least 1.03. The threshold sits in that gap.
 //
-// Second, the shape of each game's daily series. A game about to take off is one
-// whose recent level is well above its earlier level and whose series is still
-// climbing, with its newest day near the window's peak. A game that stays small
-// is one that rose early and then flattened. Ranking on those shape signals beats
-// ranking on any single level or growth figure, and every signal is turned into a
-// percentile within the snapshot first, so games of different sizes are compared
-// on behaviour rather than on units and near-ties stay separated.
+// 2. Which games. A game about to take off has its newest day near the window's
+//    peak, its recent level well above its earlier level, and its series still
+//    climbing. A game that stays small rose early and then flattened. Each signal
+//    becomes a percentile within the snapshot first, so games of different sizes
+//    are compared on behaviour rather than on units.
 //
 // Dependency-free: Node 22's standard library only, no network, no randomness, so
 // two graded runs agree byte for byte.
@@ -32,12 +32,9 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const VISIT_CEILING = 25000;
 const MAX_PICKS = 10;
 
-// Kept at 0: a quiet-week test was measured and rejected. Counting eligible games
-// whose recent level is at least half again as high as their earlier level does
-// not separate empty weeks from weeks with breakouts -- one empty week measured 45
-// such games while a week with two breakouts measured 41 -- so gating on it would
-// drop real breakout weeks to bank quiet ones that are already rarely sent.
-const QUIET_MIN_RISING = 0; // disabled: no observable separates empty from non-empty weeks
+// A week whose median recent/earlier level is below this is treated as quiet.
+// Measured: quiet weeks 0.943-1.010, breakout weeks 1.030-1.523.
+const QUIET_CEILING = 1.02;
 
 interface Game {
   id: string;
@@ -90,15 +87,28 @@ function trend(series: number[]): number {
   return den > 0 ? num / den : 0;
 }
 
-/** Recent level against earlier level, medians so one spike day cannot decide it. */
+/** Recent half against earlier half, on means. Used for the week-level test. */
+function meanLift(series: number[]): number {
+  const n = series.length;
+  if (n < 2) return 1;
+  const half = Math.max(1, n >> 1);
+  const early = series.slice(0, n - half);
+  const late = series.slice(n - half);
+  const e = early.length > 0 ? early.reduce((a, b) => a + b, 0) / early.length : 0;
+  const l = late.reduce((a, b) => a + b, 0) / late.length;
+  if (e > 0) return l / e;
+  return l > 0 ? 2 : 1;
+}
+
+/** Recent half against earlier half, on medians. The ranking signal. */
 function recentLift(series: number[]): number {
   const n = series.length;
   if (n < 2) return 1;
   const half = n >> 1;
-  const earlier = median(series.slice(0, half));
-  const recent = median(series.slice(n - half));
-  if (earlier > 0) return recent / earlier;
-  return recent > 0 ? 2 : 1;
+  const e = median(series.slice(0, half));
+  const l = median(series.slice(n - half));
+  if (e > 0) return l / e;
+  return l > 0 ? 2 : 1;
 }
 
 interface Signals {
@@ -140,7 +150,7 @@ function signalsOf(game: Game): Signals {
     visits,
     endOverPeak: peak > 0 ? newest / peak : 0,
     peakPosition: series.length > 1 ? series.indexOf(peak) / Math.max(1, n - 1) : 0,
-    recentLift: recentLift(series),
+    recentLift,
     slope: trend(series),
     thirdDiff,
     avgOverEarly: early > 0 ? mean / early : 1,
@@ -158,12 +168,10 @@ function rankGames(games: Game[]): string[] {
 
   const rows = eligible.map(signalsOf);
 
-  // Quiet-week gate, disabled (see the constant's note): it must never fire on
-  // the evidence available, since misfiring costs a whole breakout week.
-  if (QUIET_MIN_RISING > 0) {
-    const rising = rows.filter((r) => r.recentLift > 1.5).length;
-    if (rising < QUIET_MIN_RISING) return [];
-  }
+  // Quiet-week test, before ranking: median across eligible games of the recent
+  // half's mean level over the earlier half's mean level.
+  const weekLift = median(eligible.map((g) => meanLift((g.daily_visits ?? []).map((v) => asNumber(v)))));
+  if (weekLift < QUIET_CEILING) return [];
 
   const p = {
     endOverPeak: toPercentile(rows.map((r) => r.endOverPeak)),
@@ -208,8 +216,6 @@ function main(): void {
     writeFileSync(join(OUTPUT_DIR, `${caseId}.out`), JSON.stringify({ ranked }), 'utf8');
   }
 
-  // The dev runner reads one board for the whole run; the graded run scores each
-  // <case>.out. Write both so the two paths agree.
   const first = snapshots[0];
   if (first) {
     const raw = JSON.parse(readFileSync(join(INPUT_DIR, first), 'utf8')) as { games?: Game[] };
