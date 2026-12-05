@@ -1,64 +1,39 @@
-// Offline analyser: read practice snapshots + reference outcomes, look at how
-// the eligible games' features separate breakouts from non-breakouts, and how
-// a "dead week" (no breakouts) looks globally.
+// Offline analysis: look at eligible games, their features, and breakout labels.
 import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 
-const KIT = process.argv[2];
-const IN = `${KIT}/examples/input`;
-const REF = `${KIT}/examples/reference`;
+const KIT = 'C:/Users/User/qwork/kit127/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4-kit';
+const IN = join(KIT, 'examples/input');
+const REF = join(KIT, 'examples/reference');
 
-function num(v, d = 0) { const n = Number(v); return Number.isFinite(n) ? n : d; }
-function mean(xs) { return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0; }
-function median(xs) { if (!xs.length) return 0; const a = xs.slice().sort((p, q) => p - q); const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; }
-function pct(xs, p) { if (!xs.length) return 0; const a = xs.slice().sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.floor(p / 100 * a.length))]; }
+function num(v: any, d = 0) { const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) ? n : d; }
+function mean(xs: number[]) { return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0; }
+function median(xs: number[]) { if (!xs.length) return 0; const a = xs.slice().sort((p, q) => p - q); const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; }
 
-const ids = readdirSync(IN).filter(f => f.endsWith('.in')).map(f => f.replace('.in', '')).sort();
-const rows = [];
-for (const id of ids) {
-  const snap = JSON.parse(readFileSync(`${IN}/${id}.in`, 'utf8'));
-  let ref;
-  try { ref = JSON.parse(readFileSync(`${REF}/${id}.out`, 'utf8')); } catch { ref = { breakouts: [], outcomes: {} }; }
-  const T = new Set(ref.breakouts || []);
-  const games = snap.games || [];
-  const elig = games.filter(g => num(g.visits) < 25000);
-  const seriesAll = games.map(g => (g.daily_visits || []).map(v => num(v)));
-  // platform-level: mean of last 3 days over mean of first 3 days across ALL games (drift)
-  const recent = mean(seriesAll.map(s => mean(s.slice(-3))));
-  const prior = mean(seriesAll.map(s => mean(s.slice(0, 3))));
-  const drift = prior > 0 ? recent / prior : 1;
-  rows.push({ id, nElig: elig.length, nBreak: T.size, T, elig, drift, kind: T.size === 0 ? 'none' : T.size <= 3 ? 'quiet' : T.size <= 10 ? 'normal' : 'viral' });
-}
-
-console.log('case kind  nBreak nElig drift(platform last3/first3)');
-for (const r of rows) console.log(r.id.padEnd(5), r.kind.padEnd(6), String(r.nBreak).padStart(2), String(r.nElig).padStart(5), r.drift.toFixed(3));
-
-// feature separation on breakout vs not
-function feats(g) {
-  const s = (g.daily_visits || []).map(v => num(v));
-  const n = s.length;
-  const rec = s.slice(-3), pri = s.slice(0, n - 3);
-  const recLevel = median(rec), priMean = mean(pri);
-  const growth = [];
-  for (let i = 1; i < n; i++) if (s[i - 1] > 0) growth.push(Math.log((s[i] + 1) / (s[i - 1] + 1)));
-  const up = growth.filter(x => x > 0).length / (growth.length || 1);
-  const recSum = rec.reduce((a, b) => a + b, 0), recMax = Math.max(...rec, 0);
-  return {
-    recLevel, priMean, total: num(g.visits), fav: num(g.favorites),
-    growthMed: median(growth), upShare: up,
-    lastRate: recLevel, ratio: priMean > 0 ? recLevel / priMean : 0,
-    favPerVisit: num(g.visits) > 0 ? num(g.favorites) / num(g.visits) : 0,
-    lastDay: s[n - 1] || 0, lastOverMax: recMax > 0 ? (s[n - 1] || 0) / recMax : 0,
-    session: num(g.avg_session_min), days: num(g.days_since_release),
-  };
-}
-const keys = ['recLevel', 'total', 'growthMed', 'upShare', 'ratio', 'favPerVisit', 'lastDay', 'lastOverMax', 'session', 'days'];
-const P = {}, N = {};
-for (const k of keys) { P[k] = []; N[k] = []; }
-for (const r of rows) {
-  if (r.kind === 'none') continue;
-  for (const g of r.elig) { const f = feats(g); const bucket = r.T.has(g.id) ? P : N; for (const k of keys) bucket[k].push(f[k]); }
-}
-console.log('\nfeature     breakout_median  nonbreakout_median  p90_breakout  p90_non');
-for (const k of keys) {
-  console.log(k.padEnd(12), median(P[k]).toFixed(3).padStart(10), median(N[k]).toFixed(3).padStart(14), pct(P[k], 90).toFixed(3).padStart(12), pct(N[k], 90).toFixed(3).padStart(10));
+for (const f of readdirSync(IN).filter(x => x.endsWith('.in')).sort()) {
+  const id = f.replace('.in', '');
+  const snap = JSON.parse(readFileSync(join(IN, f), 'utf8'));
+  const ref = JSON.parse(readFileSync(join(REF, id + '.out'), 'utf8'));
+  const T = new Set<string>(ref.breakouts ?? ref.ranked ?? []);
+  const games = snap.games ?? [];
+  let eligible = 0, bo = 0;
+  const rows: any[] = [];
+  for (const g of games) {
+    const v = num(g.visits, 0);
+    if (!(v < 25000)) continue;
+    eligible++;
+    const isBo = T.has(String(g.id));
+    if (isBo) bo++;
+    const s: number[] = (g.daily_visits ?? []).map((x: any) => num(x, 0));
+    const n = s.length;
+    const last = s[n - 1] ?? 0;
+    const mx = s.length ? Math.max(...s) : 0;
+    const first3 = mean(s.slice(0, 3));
+    const last3 = mean(s.slice(-3));
+    rows.push({ id: g.id, isBo, visits: v, last, mx, ratio: first3 > 0 ? last3 / first3 : 0, days: num(g.days_since_release), sess: num(g.avg_session_min), fav: num(g.favorites), n });
+  }
+  const pos = rows.filter(r => r.isBo);
+  console.log(`\n=== ${id}: eligible=${eligible} breakouts=${bo}`);
+  console.log('  BREAKOUTS:');
+  for (const r of pos) console.log(`   ${r.id} visits=${r.visits} last=${r.last} max=${r.mx} first3/last3=${r.ratio.toFixed(2)} days=${r.days} sess=${r.sess} fav=${r.fav} n=${r.n}`);
 }

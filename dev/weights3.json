@@ -1,0 +1,20 @@
+{
+  "weights": {
+    "bias": 0.883,
+    "logRec": 0.107,
+    "trend": 5.974,
+    "up": 3.034,
+    "ratio": 1.155,
+    "spike": -11.918,
+    "headroom": 1.342,
+    "freshness": 10.381,
+    "session": -0.126,
+    "loyalty": 4.180000000000001,
+    "growthL3": -0.621,
+    "youth": -0.1,
+    "launch": 0,
+    "climbing": 0,
+    "rally": 0.77
+  },
+  "gate": 1.045
+}
