@@ -1,0 +1,8 @@
+# Dependencies (the program itself has none — built on Node's stdlib)
+node_modules/
+package-lock.json
+npm-debug.log*
+
+# Run artifacts — the grader supplies its own /input and reads /output
+output/
+*.log

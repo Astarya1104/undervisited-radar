@@ -1,0 +1,14 @@
+{
+  "name": "undervisited-radar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Undervisited Radar: rank the next Roblox breakout. Reads snapshot JSON from MAKEFUN_INPUT_DIR and writes the top-10 eligible game ids to MAKEFUN_OUTPUT_DIR/board.json.",
+  "main": "main.ts",
+  "scripts": {
+    "start": "node main.ts"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}
