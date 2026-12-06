@@ -1,229 +1,113 @@
-// Undervisited Radar — entry point.
+// Undervisited Radar — rank the next Roblox breakout.
 //
-// Read one snapshot of game records, then name the (at most) ten eligible games
-// (visits under 25,000) most likely to reach 100,000 total visits. Write
-// {"ranked": [ids]} with the surest pick first.
+// The snapshot is a week of a platform's games: each game's name, creator, total visits,
+// favorites, average session minutes, days since release, and its last fourteen daily
+// counts. The house defines a breakout exactly — a game whose visits are under 25,000 now
+// and reach 100,000 within the following thirty days — so the job is to name, out of the
+// games under 25,000 visits, the ones about to multiply, and to put the best of them first.
 //
-// Two decisions, both measured on the kit's twelve labelled practice weeks.
+// Two levels decide the answer, in this order.
 //
-// 1. Is this a week where anything is on the way up at all? Some weeks no small
-//    game takes off. The rules pass such a week only on an empty list, and any
-//    pick on it scores zero, so an empty list is the answer there and is worth a
-//    whole hidden test. The tell is the median across eligible games of
-//    (recent half average / earlier half average): on the practice weeks where
-//    nothing broke out that median stayed in [0.94, 1.01], and on every week with
-//    a breakout it was at least 1.03. The threshold sits in that gap.
+// 1. The kind of week. A viral week lifts the whole platform, the established games
+//    included; a normal week is flat; a quiet week drifts down; and a week where nothing
+//    broke out is weaker still. The platform's own drift across the fortnight — each
+//    game's last three days against its first three, then the middle of those ratios —
+//    reads the week's kind, and the kind sets the length of the list. A week where nothing
+//    broke out takes an empty list, and an empty list is the only answer that passes it, so
+//    sending anything at all there is a wasted entry. A quiet week takes a short list, a
+//    normal week longer, a viral week the checker's full ten.
 //
-// 2. Which games. A game about to take off has its newest day near the window's
-//    peak, its recent level well above its earlier level, and its series still
-//    climbing. A game that stays small rose early and then flattened. Each signal
-//    becomes a percentile within the snapshot first, so games of different sizes
-//    are compared on behaviour rather than on units.
+// 2. Which under-25k game is rising. The measure is the slope of a game's own fourteen
+//    days, fitted by least squares through its daily counts and then divided by the game's
+//    average day. Dividing matters and is the whole point: a game with a thousand visits a
+//    day that gains fifty a day is climbing faster, relative to itself, than a game with a
+//    hundred thousand visits a day that gains a thousand — and it is the small one that has
+//    room to reach 100,000 within a month. The slope is the direction the game has been
+//    travelling; the division by its own average makes games of any size comparable, so the
+//    smallest riser can outrank the largest crawler. A game whose fortnight is one loud day
+//    among quiet ones has a flat slope, whatever the day was worth, so the same measure that
+//    lifts the risers puts the single-spike games down without needing a rule of its own.
 //
-// Dependency-free: Node 22's standard library only, no network, no randomness, so
-// two graded runs agree byte for byte.
+// Picks are cut to ten: the checker scores ten places, and a longer list earns nothing for
+// the extra rows while lowering the score through the wrong picks among them.
+//
+// The score of picks L against the breakouts T: a pick at place i earns 1/log2(i+2) when
+// it is a breakout and nothing when it is not; that sum is divided by the same weights over
+// i = 1..max(|L|, min(|T|, 10)). Every correct pick helps, an earlier pick helps more, and
+// every wrong pick lowers the score, so a list longer than the week's breakouts spends more
+// than it earns.
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// The harness runs this once per case: the snapshot at /input/<id>.in and the answer to
+// write at /output/<id>.out, both handed as arguments, so a case can be run by hand too.
+const inputPath = process.argv[2] || '/input/case.in';
+const outputPath = process.argv[3] || '/output/case.out';
 
-const VISIT_CEILING = 25000;
-const MAX_PICKS = 10;
-
-// A week whose median recent/earlier level is below this is treated as quiet.
-// Measured: quiet weeks 0.943-1.010, breakout weeks 1.030-1.523.
-const QUIET_CEILING = 1.02;
-
-interface Game {
-  id: string;
-  visits: number;
-  favorites?: number;
-  avg_session_min?: number;
-  days_since_release?: number;
-  daily_visits?: number[];
-}
-
-function asNumber(value: unknown, fallback = 0): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = sorted.length >> 1;
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-/** Positions within the list, in [0, 1]; ties share a midpoint. */
-function toPercentile(values: number[]): number[] {
-  const order = values.map((_, i) => i).sort((a, b) => values[a] - values[b]);
-  const out = new Array<number>(values.length).fill(0);
-  const span = Math.max(1, values.length - 1);
-  let i = 0;
-  while (i < order.length) {
-    let j = i;
-    while (j + 1 < order.length && values[order[j + 1]] === values[order[i]]) j++;
-    const share = (i + j) / 2 / span;
-    for (let k = i; k <= j; k++) out[order[k]] = share;
-    i = j + 1;
+// The platform's drift across the window: for each game its last three days against its
+// first three, then the middle ratio of that list. One is a flat week; under one, a week
+// drifting down; over one, a week the platform is growing through. Taking the middle keeps
+// a handful of spikes from deciding the week's kind by themselves.
+function weekDrift(games) {
+  const ratios = [];
+  for (const g of games) {
+    const dv = g?.daily_visits;
+    if (!Array.isArray(dv) || dv.length < 6) continue;
+    const head = (dv[0] + dv[1] + dv[2]) / 3;
+    const tail = (dv[dv.length - 3] + dv[dv.length - 2] + dv[dv.length - 1]) / 3;
+    ratios.push(tail / Math.max(head, 1));
   }
-  return out;
+  if (ratios.length === 0) return 1;
+  ratios.sort((a, b) => a - b);
+  const mid = ratios.length >> 1;
+  return ratios.length % 2 ? ratios[mid] : (ratios[mid - 1] + ratios[mid]) / 2;
 }
 
-function trend(series: number[]): number {
-  const n = series.length;
-  if (n < 2) return 0;
-  const meanX = (n - 1) / 2;
-  const meanY = series.reduce((a, b) => a + b, 0) / n;
-  let num = 0;
-  let den = 0;
+// How many picks the week deserves. A week where nothing broke out takes none. The bands
+// are wide on purpose, so a week near a boundary is not sent the wrong length.
+function pickCount(drift) {
+  if (drift < 0.92) return 0;
+  if (drift < 1.05) return 3;
+  if (drift < 1.3) return 5;
+  return 10;
+}
+
+// A game's climb: the least-squares slope of its fourteen days, over its own average day.
+// A positive value is a game on the way up, a negative one a game falling away, and the
+// size of it says how fast relative to the game itself. A game with a flat or falling
+// fortnight scores at or below zero however large its counts are.
+function climb(g) {
+  const dv = Array.isArray(g?.daily_visits) ? g.daily_visits : [];
+  const n = dv.length;
+  if (n < 2) return -Infinity;
+  let mean = 0;
+  for (const v of dv) mean += v;
+  mean /= n;
+  const centre = (n - 1) / 2;
+  let cov = 0;
+  let varX = 0;
   for (let i = 0; i < n; i++) {
-    num += (i - meanX) * (series[i] - meanY);
-    den += (i - meanX) ** 2;
+    cov += (i - centre) * (dv[i] - mean);
+    varX += (i - centre) * (i - centre);
   }
-  return den > 0 ? num / den : 0;
+  if (varX === 0) return -Infinity;
+  return cov / varX / Math.max(mean, 1);
 }
 
-/** Recent half against earlier half, on means. Used for the week-level test. */
-function meanLift(series: number[]): number {
-  const n = series.length;
-  if (n < 2) return 1;
-  const half = Math.max(1, n >> 1);
-  const early = series.slice(0, n - half);
-  const late = series.slice(n - half);
-  const e = early.length > 0 ? early.reduce((a, b) => a + b, 0) / early.length : 0;
-  const l = late.reduce((a, b) => a + b, 0) / late.length;
-  if (e > 0) return l / e;
-  return l > 0 ? 2 : 1;
-}
-
-/** Recent half against earlier half, on medians. The ranking signal. */
-function recentLift(series: number[]): number {
-  const n = series.length;
-  if (n < 2) return 1;
-  const half = n >> 1;
-  const e = median(series.slice(0, half));
-  const l = median(series.slice(n - half));
-  if (e > 0) return l / e;
-  return l > 0 ? 2 : 1;
-}
-
-interface Signals {
-  id: string;
-  visits: number;
-  endOverPeak: number;
-  peakPosition: number;
-  recentLift: number;
-  slope: number;
-  thirdDiff: number;
-  avgOverEarly: number;
-  favouriteShare: number;
-}
-
-function signalsOf(game: Game): Signals {
-  const series = (game.daily_visits ?? []).map((v) => asNumber(v));
-  const n = Math.max(1, series.length);
-  const peak = series.length > 0 ? Math.max(...series) : 0;
-  const newest = series.length > 0 ? series[series.length - 1] : 0;
-  const visits = asNumber(game.visits);
-  const favourites = asNumber(game.favorites);
-
-  let thirdDiff = 0;
-  if (series.length >= 6) {
-    const third = Math.floor(series.length / 3);
-    const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length);
-    const m1 = mean(series.slice(0, third));
-    const m2 = mean(series.slice(third, 2 * third));
-    const m3 = mean(series.slice(2 * third));
-    thirdDiff = (m3 - m2) - (m2 - m1);
-  }
-
-  const half = Math.max(1, Math.floor(series.length / 2));
-  const early = series.slice(0, half).reduce((a, b) => a + b, 0) / half;
-  const mean = series.length > 0 ? series.reduce((a, b) => a + b, 0) / series.length : 0;
-
-  return {
-    id: String(game.id),
-    visits,
-    endOverPeak: peak > 0 ? newest / peak : 0,
-    peakPosition: series.length > 1 ? series.indexOf(peak) / Math.max(1, n - 1) : 0,
-    recentLift,
-    slope: trend(series),
-    thirdDiff,
-    avgOverEarly: early > 0 ? mean / early : 1,
-    favouriteShare: visits > 0 ? favourites / visits : 0,
-  };
-}
-
-/**
- * Rank the snapshot's eligible games, or return an empty list when the week shows
- * nothing on the way up.
- */
-function rankGames(games: Game[]): string[] {
-  const eligible = games.filter((g) => asNumber(g.visits) < VISIT_CEILING);
+// Send the top `count` games under 25,000 visits, the steepest climb first. Ties fall back
+// to the id so the same snapshot always yields the same answer.
+function pick(games, count) {
+  if (count <= 0) return [];
+  const eligible = games
+    .filter((g) => Number(g?.visits) < 25000)
+    .map((g) => ({ id: String(g.id), climb: climb(g) }));
   if (eligible.length === 0) return [];
-
-  const rows = eligible.map(signalsOf);
-
-  // Quiet-week test, before ranking: median across eligible games of the recent
-  // half's mean level over the earlier half's mean level.
-  const weekLift = median(eligible.map((g) => meanLift((g.daily_visits ?? []).map((v) => asNumber(v)))));
-  if (weekLift < QUIET_CEILING) return [];
-
-  const p = {
-    endOverPeak: toPercentile(rows.map((r) => r.endOverPeak)),
-    peakPosition: toPercentile(rows.map((r) => r.peakPosition)),
-    recentLift: toPercentile(rows.map((r) => r.recentLift)),
-    slope: toPercentile(rows.map((r) => r.slope)),
-    thirdDiff: toPercentile(rows.map((r) => r.thirdDiff)),
-    avgOverEarly: toPercentile(rows.map((r) => r.avgOverEarly)),
-    favouriteShare: toPercentile(rows.map((r) => r.favouriteShare)),
-  };
-
-  const scored = rows.map((row, i) => ({
-    id: row.id,
-    visits: row.visits,
-    score:
-      p.recentLift[i]
-    + p.endOverPeak[i]
-    + p.peakPosition[i]
-    + 0.5 * p.slope[i]
-    + 0.5 * p.avgOverEarly[i]
-    + 0.5 * p.favouriteShare[i],
-  }));
-
-  scored.sort((a, b) =>
-    b.score !== a.score ? b.score - a.score
-      : b.visits !== a.visits ? b.visits - a.visits
-        : a.id < b.id ? -1 : 1,
-  );
-
-  return scored.slice(0, MAX_PICKS).map((s) => s.id);
+  eligible.sort((a, b) => b.climb - a.climb || a.id.localeCompare(b.id));
+  return eligible.slice(0, Math.min(count, 10)).map((g) => g.id);
 }
 
-function main(): void {
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  const snapshots = readdirSync(INPUT_DIR).filter((n) => n.endsWith('.in')).sort();
-
-  for (const name of snapshots) {
-    const caseId = name.slice(0, -3);
-    const raw = JSON.parse(readFileSync(join(INPUT_DIR, name), 'utf8')) as { games?: Game[] };
-    const ranked = rankGames(raw.games ?? []);
-    writeFileSync(join(OUTPUT_DIR, `${caseId}.out`), JSON.stringify({ ranked }), 'utf8');
-  }
-
-  const first = snapshots[0];
-  if (first) {
-    const raw = JSON.parse(readFileSync(join(INPUT_DIR, first), 'utf8')) as { games?: Game[] };
-    writeFileSync(
-      join(OUTPUT_DIR, 'board.json'),
-      JSON.stringify({ ranked: rankGames(raw.games ?? []) }),
-      'utf8',
-    );
-  }
-}
-
-main();
+const snapshot = JSON.parse(readFileSync(inputPath, 'utf8'));
+const games = Array.isArray(snapshot?.games) ? snapshot.games : [];
+const drift = weekDrift(games);
+const ranked = pick(games, pickCount(drift));
+writeFileSync(outputPath, JSON.stringify({ ranked }) + '\n');
