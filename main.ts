@@ -187,13 +187,12 @@ function rankGames(games: Game[]): string[] {
     id: row.id,
     visits: row.visits,
     score:
-      p.endOverPeak[i] +
-      p.peakPosition[i] +
-      p.recentLift[i] +
-      p.slope[i] +
-      0.5 * p.thirdDiff[i] +
-      0.5 * p.avgOverEarly[i] +
-      0.5 * p.favouriteShare[i],
+      p.recentLift[i]
+    + p.endOverPeak[i]
+    + p.peakPosition[i]
+    + 0.5 * p.slope[i]
+    + 0.5 * p.avgOverEarly[i]
+    + 0.5 * p.favouriteShare[i],
   }));
 
   scored.sort((a, b) =>
